@@ -17,7 +17,12 @@
  */
 import { recordDroppedMessage } from '../../db/dropped-messages.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
-import { createMessagingGroupAgent, getMessagingGroup, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import {
+  createMessagingGroupAgent,
+  getMessagingGroup,
+  setMessagingGroupDeniedAt,
+  updateMessagingGroup,
+} from '../../db/messaging-groups.js';
 import { resolveWiringDefaults } from '../../channels/channel-defaults.js';
 import {
   routeInbound,
@@ -454,10 +459,12 @@ async function wireApprovedChannel(
     agent_group_id: agentGroupId,
     engage_mode: engage.engage_mode,
     engage_pattern: engage.engage_pattern,
-    // Deliberate card-flow choices, not channel defaults: the triggering
-    // sender is auto-admitted below, so 'known' keeps other strangers gated;
+    // Wroughtworks: the card IS the gate. Once the owner approves the channel,
+    // the agent answers the room — the same grant the admin-mention path
+    // (slack-auto-wire.ts) makes. 'known' admitted only the person who added
+    // the agent and dropped everyone else into a per-person card cascade.
     // 'accumulate' / 'shared' / priority 0 are the flow's fixed semantics.
-    sender_scope: 'known',
+    sender_scope: 'all',
     ignored_message_policy: 'accumulate',
     session_mode: 'shared',
     priority: 0,
@@ -479,6 +486,12 @@ async function wireApprovedChannel(
       added_by: approverId,
       added_at: new Date().toISOString(),
     });
+  }
+
+  // Second gate: the messaging group's own unknown_sender_policy. Without
+  // 'public' an approved channel still drops non-members (see slack-auto-wire).
+  if (mg && mg.unknown_sender_policy !== 'public') {
+    await updateMessagingGroup(mg.id, { unknown_sender_policy: 'public' });
   }
 
   await deletePendingChannelApproval(row.messaging_group_id);

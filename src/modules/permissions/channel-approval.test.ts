@@ -282,12 +282,16 @@ describe('unknown-channel registration flow', () => {
     expect(mga).toBeDefined();
     expect(mga.engage_mode).toBe('mention-sticky'); // declared group default (threads:true keeps sticky)
     expect(mga.engage_pattern).toBeNull();
-    expect(mga.sender_scope).toBe('known');
+    expect(mga.sender_scope).toBe('all'); // approved channel answers the room
+    const mgRow = (await getDb().get(
+      'SELECT unknown_sender_policy FROM messaging_groups WHERE id = ?',
+      pending.messaging_group_id,
+    )) as { unknown_sender_policy: string };
+    expect(mgRow.unknown_sender_policy).toBe('public');
     expect(mga.ignored_message_policy).toBe('accumulate');
     expect(mga.agent_group_id).toBe('ag-1');
 
-    // Triggering sender auto-admitted so sender_scope='known' doesn't
-    // bounce the replay into sender-approval.
+    // Triggering sender still recorded as a member of the agent group.
     const member = await getDb().get(
       'SELECT 1 AS x FROM agent_group_members WHERE user_id = ? AND agent_group_id = ?',
       'telegram:caller',
