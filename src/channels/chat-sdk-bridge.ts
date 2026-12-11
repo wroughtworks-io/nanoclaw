@@ -233,6 +233,47 @@ export interface MembershipEvent {
 
 export type MembershipHandler = (event: MembershipEvent) => void | Promise<void>;
 
+/** How far back, from the moment the bot joins, an inviter's tag still counts as the reason for the invite. */
+export const INVITE_MENTION_WINDOW_MS = 5 * 60 * 1000;
+/** Channel messages read back on join to look for that tag. */
+export const INVITE_LOOKBACK_LIMIT = 20;
+
+/**
+ * Mention-before-invite. In Slack, tagging an app that is not in the channel
+ * is never delivered to the app; Slack instead offers to add it, and the join
+ * that follows carries no message. The request that caused the invite is
+ * therefore lost unless we go back for it.
+ *
+ * Returns the newest message in `messages` that (a) the inviter posted,
+ * (b) tags the bot, and (c) was posted within `windowMs` before `now` — or
+ * null. Only the inviter's own tag counts: anything else in the backlog is
+ * history the bot was never asked about.
+ */
+export function findInviterMention(
+  messages: ChatMessage[],
+  opts: { botUserId: string; inviterId: string; now: number; windowMs: number },
+): ChatMessage | null {
+  const tag = `<@${opts.botUserId}>`;
+  let best: ChatMessage | null = null;
+  let bestAt = -Infinity;
+  for (const m of messages) {
+    if (m.author?.userId !== opts.inviterId) continue;
+    const at = m.metadata?.dateSent?.getTime?.();
+    if (typeof at !== 'number' || Number.isNaN(at)) continue;
+    if (at > opts.now || opts.now - at > opts.windowMs) continue;
+    const rawText = (m.raw as { text?: unknown } | undefined)?.text;
+    const tagged =
+      (typeof rawText === 'string' && rawText.includes(tag)) ||
+      (typeof m.text === 'string' && m.text.includes(`@${opts.botUserId}`));
+    if (!tagged) continue;
+    if (at > bestAt) {
+      best = m;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
 const membershipHandlers = new Map<string, MembershipHandler>();
 
 /**
@@ -537,6 +578,53 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     };
   }
 
+  /**
+   * The bot itself was added to a channel: if the inviter tagged it there in
+   * the last few minutes (the tag Slack never delivered — see
+   * findInviterMention), feed that message through the normal mention path,
+   * so the usual auto-wire or owner approval card follows and the request is
+   * answered once the channel is approved. Never throws into SDK dispatch.
+   */
+  async function replayInviterMention(event: { channelId: string; userId: string; inviterId?: string }): Promise<void> {
+    const botUserId = (adapter as { botUserId?: string }).botUserId;
+    if (!botUserId || event.userId !== botUserId || !event.inviterId) return;
+    if (typeof adapter.fetchChannelMessages !== 'function') return;
+    try {
+      const { messages } = await adapter.fetchChannelMessages(event.channelId, {
+        limit: INVITE_LOOKBACK_LIMIT,
+        direction: 'backward',
+      });
+      const hit = findInviterMention(messages, {
+        botUserId,
+        inviterId: event.inviterId,
+        now: Date.now(),
+        windowMs: INVITE_MENTION_WINDOW_MS,
+      });
+      if (!hit) {
+        log.info('Bot added to a channel — no tag by the inviter to replay', {
+          instance: instanceKey,
+          channelId: event.channelId,
+          inviterId: event.inviterId,
+        });
+        return;
+      }
+      const channelId = adapter.channelIdFromThreadId(hit.threadId);
+      log.info("Bot added to a channel — replaying the inviter's tag as the first mention", {
+        instance: instanceKey,
+        channelId,
+        inviterId: event.inviterId,
+        messageId: hit.id,
+      });
+      await setupConfig.onInbound(channelId, hit.threadId, await messageToInbound(hit, true, true));
+    } catch (err) {
+      log.error('Replaying the inviter mention failed', {
+        instance: instanceKey,
+        channelId: event.channelId,
+        err,
+      });
+    }
+  }
+
   const bridge: ChannelAdapter = {
     name: config.instance ?? adapter.name,
     channelType: adapter.name, // unchanged — semantic platform key
@@ -656,7 +744,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // TODO(member-left): when the chat core grows an onMemberLeftChannel
       // dispatch, register it here and forward with { left: true } — the
       // MembershipEvent type and dispatchMembership already carry it.
-      chat.onMemberJoinedChannel((event) => {
+      chat.onMemberJoinedChannel(async (event) => {
         dispatchMembership({
           instance: instanceKey,
           channelType: adapter.name,
@@ -664,6 +752,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           userId: event.userId,
           inviterId: event.inviterId,
         });
+        await replayInviterMention(event);
       });
 
       // Handle button clicks (ask_user_question)
