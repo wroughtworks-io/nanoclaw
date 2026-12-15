@@ -52,6 +52,10 @@ registerDeliveryAction(
       question: cardQuestion(send),
       approverUserIds: Object.keys(approvers),
       deliverToSessionChannel: true,
+      options: [
+        { label: 'Schválit a odeslat', selectedLabel: '✅ Schváleno k odeslání', value: 'approve', style: 'primary' },
+        { label: 'Neposílat', selectedLabel: '❌ Neposílat', value: 'reject', style: 'danger' },
+      ],
     });
     if (approvalId) await attachApproval(send.id, approvalId);
     else await markResolved(send.id, 'failed'); // requestApproval already told the agent why

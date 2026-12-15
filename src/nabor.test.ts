@@ -152,7 +152,9 @@ describe('approval → queue', () => {
   it('a click by someone who is not an approver queues nothing', async () => {
     await enable();
     const approvalId = await proposeViaModule();
-    expect((await getPendingApproval(approvalId))?.approver_user_id).toBe(`${RENE},${VLADA}`);
+    const card = await getPendingApproval(approvalId);
+    expect(card?.approver_user_id).toBe(`${RENE},${VLADA}`);
+    expect(JSON.parse(card!.options_json).map((o: { value: string }) => o.value)).toEqual(['approve', 'reject']);
     await click(approvalId, 'UMARTA');
     expect(queued()).toEqual([]);
     expect(await getPendingApproval(approvalId)).toBeDefined();

@@ -224,6 +224,11 @@ export interface RequestApprovalOptions {
   approverUserIds?: string[];
   /** Post the card in the session's own messaging group instead of an approver's DM. */
   deliverToSessionChannel?: boolean;
+  /**
+   * Replace the three default buttons. Values must be 'approve' or 'reject' only:
+   * reason capture listens to the approver's DM, which a channel card is not.
+   */
+  options?: RawOption[];
 }
 
 /**
@@ -244,6 +249,14 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
     approverUserIds,
     deliverToSessionChannel,
   } = opts;
+  const options = opts.options ?? APPROVAL_OPTIONS;
+  if (
+    opts.options &&
+    opts.options.some((o) => typeof o === 'string' || !['approve', 'reject'].includes(o.value ?? ''))
+  ) {
+    await notifyAgent(session, `${action} failed: custom approval buttons may only approve or reject.`);
+    return null;
+  }
 
   if (approverUserIds && (approverUserIds.length === 0 || approverUserIds.some((u) => u.includes(',')))) {
     await notifyAgent(session, `${action} failed: invalid approver list.`);
@@ -276,7 +289,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
   }
 
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const normalizedOptions = normalizeOptions(APPROVAL_OPTIONS);
+  const normalizedOptions = normalizeOptions(options);
   await createPendingApproval({
     approval_id: approvalId,
     session_id: session.id,
@@ -307,7 +320,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
           questionId: approvalId,
           title,
           question,
-          options: APPROVAL_OPTIONS,
+          options,
         }),
         undefined,
         target.messagingGroup.instance,
