@@ -20,7 +20,7 @@ export const navrhnoutOsloveni: McpToolDefinition = {
   tool: {
     name: 'navrhnout_osloveni',
     description:
-      "Propose contacting ONE candidate on LinkedIn from Vlada's account. The host posts an approval card in this conversation with exactly your text; only Rene or Vlada can approve it, and only then is it queued for sending. Do not ask for approval yourself and do not say it was sent. Text in Czech unless the candidate is clearly not Czech-speaking.",
+      "Propose contacting ONE candidate on LinkedIn from Vláďa's account (write his name Vláďa, never Vlada). The host posts an approval card in this conversation with exactly your text; only Rene or Vlada can approve it, and only then is it queued for sending. Do not ask for approval yourself and do not say it was sent. Text in Czech unless the candidate is clearly not Czech-speaking.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -31,7 +31,7 @@ export const navrhnoutOsloveni: McpToolDefinition = {
           type: 'string',
           description: 'Why this person matches the role brief, with the evidence (max 600 characters)',
         },
-        text: { type: 'string', description: 'The exact message to send, as Vlada (max 1900 characters)' },
+        text: { type: 'string', description: 'The exact message to send, as Vláďa (max 1900 characters)' },
       },
       required: ['profile', 'name', 'reason', 'text'],
     },
@@ -51,7 +51,7 @@ export const navrhnoutOsloveni: McpToolDefinition = {
         text: args.text,
       }),
     });
-    return ok('Proposal sent. The host is posting the approval card now; wait for Rene or Vlada.');
+    return ok('Proposal sent. The host is posting the approval card now; wait for René or Vláďa.');
   },
 };
 
