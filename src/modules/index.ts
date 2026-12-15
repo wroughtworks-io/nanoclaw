@@ -25,3 +25,4 @@ import './permissions/index.js';
 import './agent-to-agent/index.js';
 import './self-mod/index.js';
 import './person-memory/index.js';
+import './nabor/index.js';

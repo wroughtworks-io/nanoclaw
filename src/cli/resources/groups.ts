@@ -73,6 +73,7 @@ function presentConfig(row: ContainerConfigRow): Record<string, unknown> {
     instant_ack: row.instant_ack === 1,
     ack_delay_ms: row.ack_delay_ms ?? null,
     person_memory: row.person_memory === 1,
+    nabor_approvers: row.nabor_approvers ? JSON.parse(row.nabor_approvers) : null,
     updated_at: row.updated_at,
   };
 }
@@ -375,7 +376,7 @@ registerResource({
       access: 'approval',
       description:
         'Update container config scalar fields. Changes are saved but do NOT take effect until you run `ncl groups restart`. ' +
-        'Use --id <group-id> and any of: --provider, --model, --effort, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --notion-broker (true|false; opts the agent in to the per-requester Notion MCP server), --slack-context-fetch (true|false; on a Slack mention, fetch the thread/channel history as background context; host-side, takes effect immediately), --instant-ack (true|false; react with eyes on the message that woke the agent if no reply lands within the delay), --ack-delay-ms (0-60000 or "default"; delay before the eyes reaction, default 3000), --person-memory (true|false; per-person memory in DM sessions, written only on the person\'s yes; takes effect at the next container start), ' +
+        'Use --id <group-id> and any of: --provider, --model, --effort, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --notion-broker (true|false; opts the agent in to the per-requester Notion MCP server), --slack-context-fetch (true|false; on a Slack mention, fetch the thread/channel history as background context; host-side, takes effect immediately), --instant-ack (true|false; react with eyes on the message that woke the agent if no reply lands within the delay), --ack-delay-ms (0-60000 or "default"; delay before the eyes reaction, default 3000), --person-memory (true|false; per-person memory in DM sessions, written only on the person\'s yes; takes effect at the next container start), --nabor-approvers ("slack:U1=rene,slack:U2=vlada" or "off"; who may approve Nábor sends, decision 0034), ' +
         '--timezone (IANA id like "Europe/Lisbon"; "" clears back to the install default; scheduled-task times follow it immediately, message display after restart).',
       handler: async (args) => {
         const id = args.id as string;
@@ -399,6 +400,7 @@ registerResource({
             | 'instant_ack'
             | 'ack_delay_ms'
             | 'person_memory'
+            | 'nabor_approvers'
           >
         > = {};
         if (args.provider !== undefined) updates.provider = args.provider as string;
@@ -424,6 +426,9 @@ registerResource({
             throw new Error('--person-memory must be true or false');
           }
           updates.person_memory = flag === 'true' || flag === '1' ? 1 : 0;
+        }
+        if (args['nabor-approvers'] !== undefined || args.nabor_approvers !== undefined) {
+          updates.nabor_approvers = parseNaborApprovers(String(args['nabor-approvers'] ?? args.nabor_approvers));
         }
         if (args['instant-ack'] !== undefined || args.instant_ack !== undefined) {
           const flag = String(args['instant-ack'] ?? args.instant_ack).toLowerCase();
@@ -460,7 +465,7 @@ registerResource({
 
         if (Object.keys(updates).length === 0) {
           throw new Error(
-            'Nothing to update — provide at least one of: --provider, --model, --effort, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --notion-broker, --slack-context-fetch, --instant-ack, --ack-delay-ms, --person-memory, --timezone',
+            'Nothing to update — provide at least one of: --provider, --model, --effort, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --notion-broker, --slack-context-fetch, --instant-ack, --ack-delay-ms, --person-memory, --nabor-approvers, --timezone',
           );
         }
 
@@ -656,3 +661,16 @@ registerResource({
     },
   },
 });
+
+/** "slack:U1=rene,slack:U2=vlada" → JSON map; "off" → null. Ids must be namespaced; names are short lowercase words. */
+export function parseNaborApprovers(raw: string): string | null {
+  const v = raw.trim();
+  if (v === 'off' || v === '') return null;
+  const map: Record<string, string> = {};
+  for (const pair of v.split(',')) {
+    const m = pair.trim().match(/^([a-z0-9-]+:[A-Za-z0-9_]+)=([a-z][a-z0-9-]{0,31})$/);
+    if (!m) throw new Error(`--nabor-approvers: "${pair}" is not <channel>:<user-id>=<name>`);
+    map[m[1]] = m[2];
+  }
+  return JSON.stringify(map);
+}
