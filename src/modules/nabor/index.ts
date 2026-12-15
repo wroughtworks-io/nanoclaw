@@ -75,7 +75,7 @@ registerApprovalHandler(ACTION, async ({ payload, userId, notify }) => {
     throw e;
   }
   await notify(
-    `Oslovení ${sendId} schválil(a) ${by}. Text je ve frontě pro odeslání z účtu Vlady; odešle ho worker na Macu.`,
+    `Oslovení ${sendId} schválil(a) ${by}. Text je ve frontě pro odeslání z účtu Vládi; odešle ho worker na Macu.`,
   );
 });
 

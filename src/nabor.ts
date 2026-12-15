@@ -121,7 +121,7 @@ export function cardQuestion(s: Pick<NaborSend, 'name' | 'headline' | 'profile' 
     '',
     `*Proč:* ${s.reason}`,
     '',
-    '*Zpráva (odešle se přesně takto, z účtu Vlady):*',
+    '*Zpráva (odešle se přesně takto, z účtu Vládi):*',
     quoted,
   ].join('\n');
 }
