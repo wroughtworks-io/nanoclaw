@@ -216,6 +216,14 @@ export interface RequestApprovalOptions {
   question: string;
   /** Deliver the card to this specific user instead of all of the session group's admins. */
   approverUserId?: string;
+  /**
+   * Only these users may resolve the card (any one of them). With
+   * `deliverToSessionChannel` the card is posted where the conversation is, so
+   * every listed approver can see and click it. Takes precedence over approverUserId.
+   */
+  approverUserIds?: string[];
+  /** Post the card in the session's own messaging group instead of an approver's DM. */
+  deliverToSessionChannel?: boolean;
 }
 
 /**
@@ -224,23 +232,47 @@ export interface RequestApprovalOptions {
  * caller's perspective — the admin's response kicks off the registered
  * approval handler for this action via the response dispatcher.
  */
-export async function requestApproval(opts: RequestApprovalOptions): Promise<void> {
-  const { session, action, payload, title, question, agentName, approverUserId } = opts;
+export async function requestApproval(opts: RequestApprovalOptions): Promise<string | null> {
+  const {
+    session,
+    action,
+    payload,
+    title,
+    question,
+    agentName,
+    approverUserId,
+    approverUserIds,
+    deliverToSessionChannel,
+  } = opts;
 
-  const approvers = approverUserId ? [approverUserId] : await pickApprover(session.agent_group_id);
+  if (approverUserIds && (approverUserIds.length === 0 || approverUserIds.some((u) => u.includes(',')))) {
+    await notifyAgent(session, `${action} failed: invalid approver list.`);
+    return null;
+  }
+  const approvers = approverUserIds ?? (approverUserId ? [approverUserId] : await pickApprover(session.agent_group_id));
   if (approvers.length === 0) {
     await notifyAgent(session, `${action} failed: no owner or admin configured to approve.`);
-    return;
+    return null;
   }
 
   const originChannelType = session.messaging_group_id
     ? ((await getMessagingGroup(session.messaging_group_id))?.channel_type ?? '')
     : '';
 
-  const target = await pickApprovalDelivery(approvers, originChannelType);
+  const sessionChannel =
+    deliverToSessionChannel && session.messaging_group_id
+      ? await getMessagingGroup(session.messaging_group_id)
+      : undefined;
+  if (deliverToSessionChannel && !sessionChannel) {
+    await notifyAgent(session, `${action} failed: this conversation has no channel to post the approval in.`);
+    return null;
+  }
+  const target = sessionChannel
+    ? { userId: approvers.join(','), messagingGroup: sessionChannel }
+    : await pickApprovalDelivery(approvers, originChannelType);
   if (!target) {
     await notifyAgent(session, `${action} failed: no DM channel found for any eligible approver.`);
-    return;
+    return null;
   }
 
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -259,7 +291,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
     title,
     question,
     options_json: JSON.stringify(normalizedOptions),
-    approver_user_id: approverUserId ?? null,
+    approver_user_id: approverUserIds ? approverUserIds.join(',') : (approverUserId ?? null),
   });
 
   const adapter = getDeliveryAdapter();
@@ -286,9 +318,10 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
       // can't linger as a pending approval nobody can act on.
       await deletePendingApproval(approvalId);
       await notifyAgent(session, `${action} failed: could not deliver approval request to ${target.userId}.`);
-      return;
+      return null;
     }
   }
 
   log.info('Approval requested', { action, approvalId, agentName, approver: target.userId });
+  return approvalId;
 }

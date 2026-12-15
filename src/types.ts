@@ -43,6 +43,8 @@ export interface ContainerConfigRow {
   ack_delay_ms?: number | null;
   /** 1 = agent opts in to per-person memory in DM sessions (migration 028, decision 0026). */
   person_memory?: number;
+  /** JSON map namespaced user id → short name; who may approve Nábor sends. NULL = off (migration 029, decision 0034). */
+  nabor_approvers?: string | null;
   updated_at: string;
 }
 
@@ -258,7 +260,10 @@ export interface PendingApproval {
   /** Original approval-card body, retained when the card reaches a terminal state. */
   question: string;
   options_json: string;
-  /** When set, only this exact user may resolve the approval. */
+  /**
+   * When set, only these users may resolve the approval: one namespaced id, or
+   * several joined by commas (namespaced ids never contain a comma).
+   */
   approver_user_id: string | null;
 }
 

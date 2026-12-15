@@ -16,6 +16,7 @@ const SCALAR_COLUMNS = new Set([
   'instant_ack',
   'ack_delay_ms',
   'person_memory',
+  'nabor_approvers',
 ]);
 const JSON_COLUMNS = new Set(['skills', 'mcp_servers', 'packages_apt', 'packages_npm', 'additional_mounts']);
 
@@ -96,6 +97,7 @@ export async function updateContainerConfigScalars(
       | 'instant_ack'
       | 'ack_delay_ms'
       | 'person_memory'
+      | 'nabor_approvers'
     >
   >,
 ): Promise<void> {

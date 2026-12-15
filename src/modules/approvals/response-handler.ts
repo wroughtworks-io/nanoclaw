@@ -141,9 +141,9 @@ async function isAuthorizedApprovalClick(approval: PendingApproval, payload: Res
   const userId = namespacedUserId(payload);
   if (!userId) return false;
 
-  // An approval may name a specific approver; only that exact user may resolve it.
+  // An approval may name its approvers (one id, or several joined by commas); only they may resolve it.
   if (approval.approver_user_id) {
-    return userId === approval.approver_user_id;
+    return approval.approver_user_id.split(',').includes(userId);
   }
 
   const agentGroupId =
