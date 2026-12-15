@@ -127,3 +127,33 @@ describe('messaging-groups CLI create resolves unknown_sender_policy from the ch
     expect((await getMessagingGroupByPlatform('stalechan-mg', 's-1'))?.unknown_sender_policy).toBe('strict');
   });
 });
+
+describe('messaging-groups send', () => {
+  beforeEach(async () => {
+    await runMigrations(await initTestDb());
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await closeDb();
+  });
+
+  it('injects the message as addressed to the agent, so a mention-mode wiring wakes', async () => {
+    const router = await import('../../router.js');
+    const spy = vi.spyOn(router, 'routeInbound').mockResolvedValue(undefined as never);
+    await dispatch(
+      { id: 'req-s0', command: 'messaging-groups-create', args: { channel_type: 'telegram', platform_id: 'g-send' } },
+      { caller: 'host' },
+    );
+    const resp = await dispatch(
+      {
+        id: 'req-s1',
+        command: 'messaging-groups-send',
+        args: { channel_type: 'telegram', platform_id: 'g-send', text: 'hi' },
+      },
+      { caller: 'host' },
+    );
+    expect(resp.ok).toBe(true);
+    expect(spy).toHaveBeenCalledOnce();
+    expect(spy.mock.calls[0][0].message.isMention).toBe(true);
+  });
+});
