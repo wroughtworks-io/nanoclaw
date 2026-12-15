@@ -117,6 +117,9 @@ registerResource({
           message: {
             id: `send-${randomUUID()}`,
             kind: 'chat',
+            // An injected message is addressed to the agent by definition. Without this a wiring in
+            // engage_mode 'mention' (every Slack channel and DM) only accumulates it and never wakes.
+            isMention: true,
             timestamp: new Date().toISOString(),
             content: JSON.stringify({
               text,
