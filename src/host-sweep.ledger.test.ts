@@ -91,6 +91,13 @@ describe('ack noted, settled when the container stops', () => {
     expect(pending()).toBe(0);
   });
 
+  it('history is not noted: unknown and already-ended jobs leave pending_end empty', () => {
+    ledgerAcked('never-started', 's1', 'delivered');
+    ledgerEnd(JOB, 'delivered', TOKENS);
+    ledgerAcked(JOB, 's1', 'delivered');
+    expect(pending()).toBe(0);
+  });
+
   it('settle touches only its own session', () => {
     ledgerAcked(JOB, 's1', 'delivered');
     ledgerSettle('s2');

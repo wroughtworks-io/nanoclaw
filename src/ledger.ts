@@ -362,6 +362,10 @@ export function ledgerEnd(jobId: string, outcome: 'delivered' | 'failed', tokens
  */
 export function ledgerAcked(jobId: string, sessionId: string, outcome: 'delivered' | 'failed'): void {
   run((d) => {
+    // The sweep hands over every terminal ack in the session's history on each pass; only a job
+    // that started and is still open needs noting, so history stays a read.
+    const id = safeId(jobId);
+    if (!startedRow(d, id) || ended(d, id)) return;
     d.prepare('INSERT OR IGNORE INTO pending_end (job_id, session_id, outcome, at) VALUES (?, ?, ?, ?)').run(
       jobId,
       sessionId,
