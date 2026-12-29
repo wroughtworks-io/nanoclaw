@@ -158,6 +158,39 @@ async function sweep(): Promise<void> {
   setTimeout(() => void sweep(), SWEEP_INTERVAL_MS);
 }
 
+/**
+ * Job ids named by `ledger_turn` system rows the container wrote but the host has not delivered
+ * yet. Read failures yield an empty set — the fallback then behaves as before rather than not at all.
+ */
+export function ledgerTurnsAwaitingDelivery(mailbox: {
+  getDueMessages(excludeIds?: ReadonlySet<string>): { kind: string; content: string }[];
+  getDeliveredIds(): Set<string>;
+}): Set<string> {
+  const ids = new Set<string>();
+  try {
+    for (const m of mailbox.getDueMessages(mailbox.getDeliveredIds())) {
+      if (m.kind !== 'system') continue;
+      let c: unknown;
+      try {
+        c = JSON.parse(m.content);
+      } catch {
+        continue;
+      }
+      const o = c as { action?: unknown; job_ids?: unknown };
+      if (o?.action !== 'ledger_turn' || !Array.isArray(o.job_ids)) continue;
+      for (const id of o.job_ids) if (typeof id === 'string') ids.add(id);
+    }
+  } catch (err) {
+    log.warn('Ledger: could not read pending turn rows; fallback closes every acked job', { err });
+  }
+  return ids;
+}
+
+/** The acks the ledger fallback should close: those whose turn row is not waiting to be delivered. */
+export function ledgerFallbackAcks<T extends { messageId: string }>(acks: T[], pendingTurns: ReadonlySet<string>): T[] {
+  return acks.filter((a) => !pendingTurns.has(a.messageId));
+}
+
 /** A per-task session with no live tasks and no running container is spent → close it. */
 export function shouldCloseTaskSession(
   threadId: string | null,
@@ -177,9 +210,13 @@ async function sweepSession(session: Session): Promise<void> {
     const exists = await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
       const acks = mailbox.getTerminalProcessingAcks();
       mailbox.applyProcessingAcks(acks);
-      // Job ledger fallback: the container's ledger_turn row normally ends the job first (with
-      // tokens); this closes any job whose turn row never arrived. Idempotent.
-      for (const ack of acks) ledgerEnd(ack.messageId, ack.status === 'completed' ? 'delivered' : 'failed');
+      // Job ledger fallback: closes a job whose container turn row never arrived. A turn row still
+      // waiting for delivery wins — it carries the tokens, and the ledger keeps only the first
+      // terminal per job, so closing here first would drop them (BUILD_LOG #1162).
+      const pendingTurns = ledgerTurnsAwaitingDelivery(mailbox);
+      for (const ack of ledgerFallbackAcks(acks, pendingTurns)) {
+        ledgerEnd(ack.messageId, ack.status === 'completed' ? 'delivered' : 'failed');
+      }
       dueCount = mailbox.countDueMessages();
       shouldWake = dueCount > 0 && !isContainerRunning(session.id);
       if (!shouldWake) {
