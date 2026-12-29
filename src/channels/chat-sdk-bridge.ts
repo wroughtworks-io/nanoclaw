@@ -755,6 +755,19 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         await replayInviterMention(event);
       });
 
+      // Reactions: forwarded for the job ledger's feedback rows. The SDK has already dropped the
+      // bot's own reactions (user.isMe); only whether the message was ours to be rated is decided
+      // host-side.
+      chat.onReaction(async (event) => {
+        try {
+          if (event.user?.isMe || !event.user?.userId || !event.messageId) return;
+          const channelId = adapter.channelIdFromThreadId(event.threadId);
+          setupConfig.onReaction?.(channelId, event.messageId, event.rawEmoji, event.added, event.user.userId);
+        } catch (err) {
+          log.warn('Reaction forwarding failed', { err });
+        }
+      });
+
       // Handle button clicks (ask_user_question)
       chat.onAction(async (event) => {
         if (!event.actionId.startsWith('ncq:')) return;

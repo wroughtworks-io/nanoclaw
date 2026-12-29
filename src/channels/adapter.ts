@@ -23,6 +23,12 @@ export interface ChannelSetup {
 
   /** Called when a user clicks a button/action in a card (e.g., ask_user_question response). */
   onAction(questionId: string, selectedOption: string, userId: string): void;
+
+  /**
+   * A person added or removed a reaction on a message (the adapter's own reactions are already
+   * dropped). `messageId` is the platform message id; `userId` is the raw platform user id.
+   */
+  onReaction?(channelId: string, messageId: string, rawEmoji: string, added: boolean, userId: string): void;
 }
 
 /** Delivery address used for reply-to overrides and (normally) the inbound's own origin. */

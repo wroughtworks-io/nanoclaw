@@ -3,7 +3,7 @@
  * SQLite reads runner-owned outbound state read-only and records delivery in
  * host-owned inbound state; other implementations preserve that ownership.
  */
-import { ledgerBlocked } from './ledger.js';
+import { ledgerBlocked, ledgerDelivered } from './ledger.js';
 import {
   getRunningSessions,
   getActiveSessions,
@@ -544,6 +544,18 @@ async function deliverMessage(
   });
 
   clearOutbox(session.agent_group_id, session.id, msg.id);
+
+  // Job ledger: remember which job produced this message, so a person's reaction to it is
+  // feedback on that job. No-op when the ledger is off, the job is unknown or there is no ts.
+  if (msg.inReplyTo && platformMsgId) {
+    ledgerDelivered({
+      platform: route.channelType,
+      channel: route.platformId,
+      ts: platformMsgId,
+      jobId: msg.inReplyTo,
+      instance: deliverInstance,
+    });
+  }
 
   if (reroutedFrom) {
     // Best effort, never awaited by delivery: the reply is already where it belongs.

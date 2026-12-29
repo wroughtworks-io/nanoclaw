@@ -17,6 +17,7 @@ import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { startHostModules, stopHostModules } from './host-lifecycle.js';
 import { routeInbound } from './router.js';
 import { log } from './log.js';
+import { ledgerFeedback } from './ledger.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
 
 // Response registry lives in response-registry.ts to break the
@@ -124,6 +125,18 @@ async function main(): Promise<void> {
           platformId,
           name,
           isGroup,
+        });
+      },
+      onReaction(channelId, messageId, rawEmoji, added, userId) {
+        // Job ledger: feedback on a message the agent delivered. Never throws into the adapter.
+        ledgerFeedback({
+          platform: adapter.channelType,
+          channel: channelId,
+          ts: messageId,
+          added,
+          rawEmoji,
+          requester: `${adapter.channelType}:${userId}`,
+          instance: adapter.instance ?? adapter.channelType,
         });
       },
       onAction(questionId, selectedOption, userId) {
