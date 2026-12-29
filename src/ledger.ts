@@ -1,0 +1,407 @@
+/**
+ * Job ledger (Wroughtworks decisions 0039–0041).
+ *
+ * The host — never the model — appends one row per step of a job. A job is one waking inbound
+ * message handled by one agent's session. Rows follow the fleet event contract v1
+ * (wroughtworks apps/mission-control/contract/events.v1.schema.json); `session_id` is the only
+ * column outside the contract and is never exported.
+ *
+ *   - Separate SQLite file, data/ledger.db, insert-only: triggers refuse UPDATE and DELETE.
+ *     The only way to remove rows is the retention and erasure procedure, which drops the
+ *     trigger deliberately (0040, 0041).
+ *   - Labels, never content (0041): labels are fixed host strings chosen here, never message text.
+ *   - Off unless NANOCLAW_LEDGER names the environment (staging | production). Off, every
+ *     function is a no-op and no file is created.
+ *   - Never throws into the host: a ledger failure is logged and the work goes on.
+ *   - Idempotent where the host repeats itself: a job starts once, ends once (unique indexes +
+ *     INSERT OR IGNORE), so the sweep re-reading acks cannot double-count.
+ */
+import Database from 'better-sqlite3';
+import fs from 'fs';
+import path from 'path';
+
+import { DATA_DIR } from './config.js';
+import { readEnvFile } from './env.js';
+import { log } from './log.js';
+
+export type LedgerType =
+  | 'handover'
+  | 'started'
+  | 'waiting'
+  | 'approved'
+  | 'rejected'
+  | 'delivered'
+  | 'failed'
+  | 'blocked'
+  | 'subagent_started'
+  | 'subagent_finished';
+export type LedgerKind = 'conversation' | 'record' | 'message' | 'document';
+export type LedgerGuard = 'harness' | 'proxy' | 'reply-routing' | 'approval-hold' | 'rights' | 'other';
+export interface LedgerTokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
+
+export interface LedgerRow {
+  seq: number;
+  t: string;
+  env: string;
+  agent: string;
+  job_id: string;
+  request_id: string;
+  type: LedgerType;
+  kind: LedgerKind;
+  tool: string;
+  label: string;
+  requester: string | null;
+  from_agent: string | null;
+  subagent_id: string | null;
+  guard: LedgerGuard | null;
+  tokens: string | null;
+  session_id: string | null;
+}
+
+const ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+const ENVS = new Set(['staging', 'production']);
+
+let db: Database.Database | null = null;
+let envName: string | null = null;
+let resolved = false;
+
+function configuredEnv(): string | null {
+  const raw = process.env.NANOCLAW_LEDGER ?? readEnvFile(['NANOCLAW_LEDGER']).NANOCLAW_LEDGER ?? '';
+  const v = raw.trim();
+  if (!v) return null;
+  if (!ENVS.has(v)) {
+    log.warn('NANOCLAW_LEDGER must be staging or production; ledger stays off', { value: v });
+    return null;
+  }
+  return v;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS events (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  t           TEXT NOT NULL,
+  env         TEXT NOT NULL,
+  agent       TEXT NOT NULL,
+  job_id      TEXT NOT NULL,
+  request_id  TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  tool        TEXT NOT NULL,
+  label       TEXT NOT NULL,
+  requester   TEXT,
+  from_agent  TEXT,
+  subagent_id TEXT,
+  guard       TEXT,
+  tokens      TEXT,
+  session_id  TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_once ON events(job_id, type)
+  WHERE type IN ('handover', 'started', 'delivered', 'failed');
+CREATE UNIQUE INDEX IF NOT EXISTS events_sub_once ON events(job_id, type, subagent_id)
+  WHERE type IN ('subagent_started', 'subagent_finished');
+CREATE INDEX IF NOT EXISTS events_job ON events(job_id, seq);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
+CREATE INDEX IF NOT EXISTS events_t ON events(t);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'ledger is append-only: use the retention procedure'); END;
+`;
+
+function handle(): Database.Database | null {
+  if (resolved) return db;
+  resolved = true;
+  envName = configuredEnv();
+  if (!envName) return null;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    db = new Database(path.join(DATA_DIR, 'ledger.db'));
+    db.pragma('journal_mode = WAL');
+    db.exec(SCHEMA);
+    log.info('Job ledger on', { env: envName });
+  } catch (err) {
+    log.error('Job ledger could not open; staying off', { err });
+    db = null;
+  }
+  return db;
+}
+
+/** Tests only: open an in-memory ledger (or close it with null). */
+export function _openLedgerForTest(env: string | null): Database.Database | null {
+  db?.close();
+  db = null;
+  resolved = true;
+  envName = env;
+  if (env) {
+    db = new Database(':memory:');
+    db.exec(SCHEMA);
+  }
+  return db;
+}
+
+/** Tests only: the open ledger handle. */
+export function _ledgerDbForTest(): Database.Database | null {
+  return db;
+}
+
+export function ledgerOn(): boolean {
+  return handle() !== null;
+}
+
+/** Contract ids allow [A-Za-z0-9_.:-]{1,80}; anything else is replaced by a stable digest. */
+export function safeId(raw: string): string {
+  if (ID.test(raw)) return raw;
+  const cleaned = raw.replace(/[^A-Za-z0-9_.:-]/g, '_');
+  if (cleaned.length <= 80) return cleaned || 'id';
+  let h = 0;
+  for (let i = 0; i < raw.length; i++) h = (Math.imul(31, h) + raw.charCodeAt(i)) | 0;
+  return `${cleaned.slice(0, 68)}.${(h >>> 0).toString(36)}`;
+}
+
+/** Agent slug from the agent group's name: "Klára" → "klara". */
+export function agentSlug(name: string): string {
+  const s = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return /^[a-z]/.test(s) ? s : `a-${s}`.slice(0, 40);
+}
+
+function label(s: string): string {
+  const one = s.replace(/[\r\n\t]+/g, ' ').trim();
+  return (one.length > 80 ? one.slice(0, 79) + '…' : one) || 'Job';
+}
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function run(fn: (d: Database.Database) => void, what: string): void {
+  const d = handle();
+  if (!d) return;
+  try {
+    fn(d);
+  } catch (err) {
+    log.warn('Job ledger write failed', { what, err });
+  }
+}
+
+const INSERT = `INSERT OR IGNORE INTO events
+  (t, env, agent, job_id, request_id, type, kind, tool, label, requester, from_agent, subagent_id, guard, tokens, session_id)
+  VALUES (@t, @env, @agent, @job_id, @request_id, @type, @kind, @tool, @label, @requester, @from_agent, @subagent_id, @guard, @tokens, @session_id)`;
+
+export interface JobStart {
+  agentName: string;
+  jobId: string;
+  sessionId: string;
+  /** Defaults to the job id: a request that starts here. */
+  requestId?: string;
+  kind?: LedgerKind;
+  tool: string;
+  label: string;
+  requester?: string | null;
+  /** Set when another agent handed this work over. */
+  fromAgentName?: string;
+}
+
+/** A job begins: one waking message written to a session. Emits handover first when handed over. */
+export function ledgerStart(s: JobStart): void {
+  run((d) => {
+    const base = {
+      t: now(),
+      env: envName,
+      agent: agentSlug(s.agentName),
+      job_id: safeId(s.jobId),
+      request_id: safeId(s.requestId ?? s.jobId),
+      kind: s.kind ?? 'conversation',
+      tool: s.tool.slice(0, 40) || 'Slack',
+      label: label(s.label),
+      requester: s.requester ? safeId(s.requester) : null,
+      from_agent: null as string | null,
+      subagent_id: null,
+      guard: null,
+      tokens: null,
+      session_id: s.sessionId,
+    };
+    const ins = d.prepare(INSERT);
+    d.transaction(() => {
+      if (s.fromAgentName) ins.run({ ...base, type: 'handover', from_agent: agentSlug(s.fromAgentName) });
+      ins.run({ ...base, type: 'started' });
+    })();
+  }, 'start');
+}
+
+function startedRow(d: Database.Database, jobId: string): LedgerRow | undefined {
+  return d.prepare("SELECT * FROM events WHERE job_id = ? AND type = 'started'").get(safeId(jobId)) as
+    | LedgerRow
+    | undefined;
+}
+
+function ended(d: Database.Database, jobId: string): boolean {
+  return !!d.prepare("SELECT 1 FROM events WHERE job_id = ? AND type IN ('delivered','failed')").get(jobId);
+}
+
+/** Append a follow-on event to a started job, copying the job's identity. No-op for unknown or ended jobs. */
+function follow(
+  d: Database.Database,
+  jobId: string,
+  type: LedgerType,
+  extra: Partial<Pick<LedgerRow, 'label' | 'subagent_id' | 'guard' | 'tokens'>> = {},
+): boolean {
+  const j = startedRow(d, jobId);
+  if (!j || ended(d, j.job_id)) return false;
+  const r = d.prepare(INSERT).run({
+    ...j,
+    t: now(),
+    type,
+    from_agent: null,
+    subagent_id: extra.subagent_id ?? null,
+    guard: extra.guard ?? null,
+    tokens: extra.tokens ?? null,
+    label: extra.label ? label(extra.label) : j.label,
+  });
+  return r.changes > 0;
+}
+
+function waitingNow(d: Database.Database, jobId: string): boolean {
+  const last = d
+    .prepare(
+      "SELECT type FROM events WHERE job_id = ? AND type IN ('waiting','approved','rejected') ORDER BY seq DESC LIMIT 1",
+    )
+    .get(jobId) as { type: string } | undefined;
+  return last?.type === 'waiting';
+}
+
+function openSubagents(d: Database.Database, jobId: string): string[] {
+  return (
+    d
+      .prepare(
+        `SELECT subagent_id FROM events WHERE job_id = ? AND type = 'subagent_started'
+         AND subagent_id NOT IN (SELECT subagent_id FROM events WHERE job_id = ? AND type = 'subagent_finished')`,
+      )
+      .all(jobId, jobId) as Array<{ subagent_id: string }>
+  ).map((r) => r.subagent_id);
+}
+
+/**
+ * The job a session is working on now: its most recent started job that has not ended.
+ * Used where the host knows the session but not the message (approvals, guards, handovers).
+ */
+export function currentJobId(sessionId: string): string | null {
+  const d = handle();
+  if (!d) return null;
+  try {
+    const r = d
+      .prepare(
+        `SELECT job_id FROM events e WHERE session_id = ? AND type = 'started'
+         AND NOT EXISTS (SELECT 1 FROM events x WHERE x.job_id = e.job_id AND x.type IN ('delivered','failed'))
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(sessionId) as { job_id: string } | undefined;
+    return r?.job_id ?? null;
+  } catch (err) {
+    log.warn('Job ledger read failed', { what: 'currentJobId', err });
+    return null;
+  }
+}
+
+/** The request a job belongs to, for handing it on. */
+export function requestIdOf(jobId: string): string | null {
+  const d = handle();
+  if (!d) return null;
+  try {
+    return startedRow(d, jobId)?.request_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A job ends. Closes anything the contract requires closed first: open subagents finish, and a
+ * job still waiting on a person is answered `rejected` before `failed` (it can never be delivered
+ * while waiting). Idempotent: the first end wins.
+ */
+export function ledgerEnd(jobId: string, outcome: 'delivered' | 'failed', tokens?: LedgerTokens | null): void {
+  run((d) => {
+    const id = safeId(jobId);
+    d.transaction(() => {
+      if (!startedRow(d, id) || ended(d, id)) return;
+      for (const sub of openSubagents(d, id)) follow(d, id, 'subagent_finished', { subagent_id: sub });
+      let result = outcome;
+      if (waitingNow(d, id)) {
+        follow(d, id, 'rejected', { label: 'Ended while waiting on a person' });
+        result = 'failed';
+      }
+      follow(d, id, result, { tokens: tokens ? JSON.stringify(cleanTokens(tokens)) : null });
+    })();
+  }, 'end');
+}
+
+function cleanTokens(t: LedgerTokens): LedgerTokens {
+  const n = (v: unknown) => (Number.isFinite(v) && (v as number) >= 0 ? Math.round(v as number) : 0);
+  return { input: n(t.input), output: n(t.output), cache_read: n(t.cache_read), cache_write: n(t.cache_write) };
+}
+
+/** A held action goes to a person. Only the first concurrent hold opens a wait. */
+export function ledgerWaiting(sessionId: string): void {
+  run((d) => {
+    const id = currentJobId(sessionId);
+    if (id && !waitingNow(d, id)) follow(d, id, 'waiting');
+  }, 'waiting');
+}
+
+/** A person answers a hold. */
+export function ledgerAnswered(sessionId: string, outcome: 'approve' | 'reject'): void {
+  run((d) => {
+    const id = currentJobId(sessionId);
+    if (id && waitingNow(d, id)) follow(d, id, outcome === 'approve' ? 'approved' : 'rejected');
+  }, 'answered');
+}
+
+export function ledgerSubagent(jobId: string, phase: 'started' | 'finished', subagentId: string): void {
+  run((d) => {
+    const id = safeId(jobId);
+    const sub = safeId(subagentId);
+    if (phase === 'finished' && !openSubagents(d, id).includes(sub)) return;
+    if (phase === 'started' && waitingNow(d, id)) return;
+    follow(d, id, phase === 'started' ? 'subagent_started' : 'subagent_finished', { subagent_id: sub });
+  }, 'subagent');
+}
+
+/** A guard refused something during the session's current job (card 4 wires the guards). */
+export function ledgerBlocked(sessionId: string, guard: LedgerGuard, what: string): void {
+  run((d) => {
+    const id = currentJobId(sessionId);
+    if (id) follow(d, id, 'blocked', { guard, label: what });
+  }, 'blocked');
+}
+
+/** Export rows as contract events (no session_id). */
+export function toContractEvent(r: LedgerRow): Record<string, unknown> {
+  const e: Record<string, unknown> = {
+    v: 1,
+    t: r.t,
+    env: r.env,
+    agent: r.agent,
+    job_id: r.job_id,
+    request_id: r.request_id,
+    type: r.type,
+    kind: r.kind,
+    tool: r.tool,
+    label: r.label,
+  };
+  if (r.requester) e.requester = r.requester;
+  if (r.from_agent) e.from_agent = r.from_agent;
+  if (r.subagent_id) e.subagent_id = r.subagent_id;
+  if (r.guard) e.guard = r.guard;
+  if (r.tokens) e.tokens = JSON.parse(r.tokens);
+  return e;
+}

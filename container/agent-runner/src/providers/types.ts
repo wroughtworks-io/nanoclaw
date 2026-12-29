@@ -162,7 +162,12 @@ export type ProviderEvent =
    * poll-loop uses it to surface the result text to the user instead of
    * dropping it as un-wrapped scratchpad, and to skip the re-wrap nudge.
    */
-  | { type: 'result'; text: string | null; isError?: boolean }
+  | { type: 'result'; text: string | null; isError?: boolean; usage?: Record<string, unknown> }
+  /**
+   * A subagent (SDK Task/Agent tool) started or finished. Reported to the host's job ledger only
+   * (Wroughtworks decision 0039); carries the tool_use id, never the subagent's prompt.
+   */
+  | { type: 'subagent'; phase: 'started' | 'finished'; id: string }
   /**
    * An assistant text segment emitted mid-turn (e.g. between tool calls).
    * The SDK's final `result` carries only the LAST assistant text, so a

@@ -546,6 +546,8 @@ export async function processQuery(
           midTurnSent += scan.delivered;
           midTurnTail = scan.tail;
         }
+      } else if (event.type === 'subagent') {
+        reportSubagentToLedger(initialBatchIds[0], event.phase, event.id);
       } else if (event.type === 'result') {
         // A result — with or without text — means the turn is done. Mark
         // the initial batch completed now so the host sweep doesn't see
@@ -553,6 +555,7 @@ export async function processQuery(
         // follow-up pushes. The agent may have responded via MCP
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
+        reportTurnToLedger(initialBatchIds, event.isError === true, event.usage);
         markCompleted(initialBatchIds);
         if (event.text) {
           const { sent, hasUnwrapped, taskBlocks, resultBlocks } = await dispatchResultText(event.text, routing, {
@@ -1169,3 +1172,43 @@ function resolveDestinationThread(
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/**
+ * Job ledger (Wroughtworks decision 0039): tell the host a turn ended, with the SDK's token
+ * usage, as a system row. Written BEFORE the batch is acked so the host normally ends the job
+ * here, with tokens; the ack is its fallback. Never breaks a turn.
+ */
+function ledgerOn(): boolean {
+  return process.env.NANOCLAW_LEDGER === '1';
+}
+
+function reportTurnToLedger(jobIds: string[], isError: boolean, usage: Record<string, unknown> | undefined): void {
+  if (!ledgerOn() || jobIds.length === 0) return;
+  try {
+    void Promise.resolve(
+      writeMessageOut({
+        id: generateId(),
+        kind: 'system',
+        content: JSON.stringify({ action: 'ledger_turn', job_ids: jobIds, is_error: isError, usage: usage ?? null }),
+      }),
+    ).catch(() => {});
+  } catch {
+    /* bookkeeping only */
+  }
+}
+
+function reportSubagentToLedger(jobId: string | undefined, phase: 'started' | 'finished', id: string): void {
+  if (!ledgerOn() || !jobId) return;
+  try {
+    void Promise.resolve(
+      writeMessageOut({
+        id: generateId(),
+        kind: 'system',
+        content: JSON.stringify({ action: 'ledger_subagent', job_id: jobId, phase, subagent_id: id }),
+      }),
+    ).catch(() => {});
+  } catch {
+    /* bookkeeping only */
+  }
+}
+

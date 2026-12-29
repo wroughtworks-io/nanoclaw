@@ -28,6 +28,7 @@
  *        → kill + reset this message + tries++. Semantics: "container
  *        claimed a message and went quiet past tolerance since the claim."
  */
+import { ledgerEnd } from './ledger.js';
 import fs from 'fs';
 
 import { ensureEgressNetwork } from './egress-lockdown.js';
@@ -174,7 +175,11 @@ async function sweepSession(session: Session): Promise<void> {
     let dueCount = 0;
     let shouldWake = false;
     const exists = await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
-      mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
+      const acks = mailbox.getTerminalProcessingAcks();
+      mailbox.applyProcessingAcks(acks);
+      // Job ledger fallback: the container's ledger_turn row normally ends the job first (with
+      // tokens); this closes any job whose turn row never arrived. Idempotent.
+      for (const ack of acks) ledgerEnd(ack.messageId, ack.status === 'completed' ? 'delivered' : 'failed');
       dueCount = mailbox.countDueMessages();
       shouldWake = dueCount > 0 && !isContainerRunning(session.id);
       if (!shouldWake) {
@@ -321,6 +326,7 @@ function resetStuckProcessingRows(
 
     if (msg.tries >= MAX_TRIES) {
       inDb.markMessageFailed(msg.id);
+      ledgerEnd(msg.id, 'failed');
       log.warn('Message marked as failed after max retries', {
         messageId: msg.id,
         sessionId: session.id,

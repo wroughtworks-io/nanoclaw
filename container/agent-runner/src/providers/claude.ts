@@ -229,6 +229,35 @@ function formatTranscriptMarkdown(messages: ParsedMessage[], title?: string | nu
   return lines.join('\n');
 }
 
+const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
+
+/**
+ * Subagent starts and ends, read from the SDK message stream: an assistant tool_use of a
+ * subagent tool opens one, the user tool_result with the same id closes it. Only ids leave.
+ */
+export function scanSubagents(
+  message: unknown,
+  open: Set<string>,
+): Array<{ type: 'subagent'; phase: 'started' | 'finished'; id: string }> {
+  const out: Array<{ type: 'subagent'; phase: 'started' | 'finished'; id: string }> = [];
+  const m = message as { type?: string; message?: { content?: unknown } };
+  const content = m?.message?.content;
+  if (!Array.isArray(content)) return out;
+  for (const block of content as Array<Record<string, unknown>>) {
+    if (m.type === 'assistant' && block?.type === 'tool_use' && SUBAGENT_TOOLS.has(String(block.name))) {
+      const id = String(block.id ?? '');
+      if (id && !open.has(id)) {
+        open.add(id);
+        out.push({ type: 'subagent', phase: 'started', id });
+      }
+    } else if (m.type === 'user' && block?.type === 'tool_result') {
+      const id = String(block.tool_use_id ?? '');
+      if (open.delete(id)) out.push({ type: 'subagent', phase: 'finished', id });
+    }
+  }
+  return out;
+}
+
 /**
  * PreToolUse hook: record the current tool + its declared timeout so the host
  * sweep can widen its stuck tolerance while Bash is running a long-declared
@@ -593,12 +622,16 @@ export class ClaudeProvider implements AgentProvider {
 
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
       let messageCount = 0;
+      const openSubagents = new Set<string>();
       for await (const message of sdkResult) {
         if (aborted) return;
         messageCount++;
 
         // Yield activity for every SDK event so the poll loop knows the agent is working
         yield { type: 'activity' };
+
+        // Job ledger: subagents are Task/Agent tool calls; their tool_result ends them.
+        for (const sub of scanSubagents(message, openSubagents)) yield sub;
 
         if (message.type === 'system' && message.subtype === 'init') {
           yield { type: 'init', continuation: message.session_id };
@@ -633,9 +666,9 @@ export class ClaudeProvider implements AgentProvider {
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Surface either so the poll-loop can deliver a
           // billing/quota notice to the user rather than dropping the turn.
-          const m = message as { result?: string; is_error?: boolean; errors?: string[] };
+          const m = message as { result?: string; is_error?: boolean; errors?: string[]; usage?: Record<string, unknown> };
           const text = m.result ?? (m.errors && m.errors.length > 0 ? m.errors.join('\n') : null);
-          yield { type: 'result', text, isError: m.is_error === true };
+          yield { type: 'result', text, isError: m.is_error === true, usage: m.usage };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {
           yield { type: 'error', message: 'API retry', retryable: true };
         } else if (message.type === 'rate_limit_event') {

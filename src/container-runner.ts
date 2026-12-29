@@ -7,6 +7,7 @@
  * here is composition and lifecycle policy: which mounts, which env, restart
  * ordering, exit bookkeeping.
  */
+import { ledgerOn } from './ledger.js';
 import { exec } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -779,6 +780,8 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
   const env: Record<string, string> = {
     TZ: containerConfig.timezone ?? TIMEZONE,
     ...mailboxEnvironment,
+    // Job ledger on: the runner reports turn usage and subagents (decision 0039). Absent → silent.
+    ...(ledgerOn() ? { NANOCLAW_LEDGER: '1' } : {}),
   };
   // The contributed lane (ContainerSpec.contributedEnv): registry-sourced env,
   // exempt from the credential-NAME check and still refused credential VALUES.

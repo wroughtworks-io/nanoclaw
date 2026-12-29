@@ -21,6 +21,7 @@
  * exposing just user-roles/user-dms) is more churn than it's worth. Revisit
  * if either module becomes genuinely optional (see REFACTOR_PLAN open q #3).
  */
+import { ledgerWaiting } from '../../ledger.js';
 import { normalizeOptions, type RawOption } from '../../channels/ask-question.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
@@ -306,6 +307,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
     options_json: JSON.stringify(normalizedOptions),
     approver_user_id: approverUserIds ? approverUserIds.join(',') : (approverUserId ?? null),
   });
+  ledgerWaiting(session.id);
 
   const adapter = getDeliveryAdapter();
   if (adapter) {

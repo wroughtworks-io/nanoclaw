@@ -18,6 +18,7 @@
  * `channel_type === 'agent'` check. When the module is absent the check in
  * core throws with a "module not installed" message so retry → mark failed.
  */
+import { currentJobId, ledgerStart, requestIdOf } from '../../ledger.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -354,6 +355,24 @@ async function performAgentRoute(
     a2aMsgId,
     forwardedFileCount: countForwardedFiles(forwardedContent),
   });
+  // Job ledger: the routed message is a job of the target agent, handed over from the source's
+  // job (in_reply_to is the source batch's first inbound id) and part of the same request.
+  {
+    const sourceJob = (msg.in_reply_to ? msg.in_reply_to : null) ?? currentJobId(session.id);
+    const [from, to] = await Promise.all([getAgentGroup(session.agent_group_id), getAgentGroup(targetAgentGroupId)]);
+    if (from && to) {
+      ledgerStart({
+        agentName: to.name,
+        jobId: a2aMsgId,
+        sessionId: targetSession.id,
+        requestId: (sourceJob && requestIdOf(sourceJob)) || undefined,
+        kind: 'record',
+        tool: 'Agent',
+        label: `Handed over by ${from.name}`,
+        fromAgentName: from.name,
+      });
+    }
+  }
   const fresh = await getSession(targetSession.id);
   if (fresh) await wakeContainer(fresh);
 }
