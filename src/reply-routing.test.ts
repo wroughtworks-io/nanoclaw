@@ -30,6 +30,7 @@ const TEST_DIR = '/tmp/nanoclaw-test-reply-routing';
 
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createMessagingGroup } from './db/index.js';
 import { getDb } from './db/connection.js';
+import { _ledgerDbForTest, _openLedgerForTest, ledgerStart } from './ledger.js';
 import { outboundDbPath } from './mailbox/sqlite/paths.js';
 import { resolveSession, resolveTaskSession, withMailboxSession } from './session-manager.js';
 import { deliverSessionMessages, registerPostDeliveryHook, setDeliveryAdapter } from './delivery.js';
@@ -180,6 +181,32 @@ describe('reply-routing guard', () => {
     const alert = sent.find((s) => s.platformId === 'slack:D-OWNER');
     expect(alert?.text).toContain('d-bacherovky');
     expect(alert?.text).not.toContain('reply out-1'); // conversations named, content never copied
+  });
+
+  it('a reroute is recorded in the job ledger as blocked by reply-routing, on the job it answers', async () => {
+    _openLedgerForTest('staging');
+    try {
+      const { session } = await resolveSession('ag-1', 'mg-dm-tereza', null, 'shared');
+      await inbound(session, 'in-1', {
+        channelType: 'slack',
+        platformId: 'slack:D-TEREZA',
+        senderId: 'slack:U-TEREZA',
+      });
+      ledgerStart({ agentName: 'Klára', jobId: 'in-1', sessionId: session.id, tool: 'Slack', label: 'Direct message' });
+      outbound(session, 'out-1', 'slack:C-PROJECT', 'in-1');
+
+      await deliverSessionMessages(session);
+      await settle();
+
+      const rows = _ledgerDbForTest()!
+        .prepare("SELECT job_id, type, guard, label FROM events WHERE type = 'blocked'")
+        .all();
+      expect(rows).toEqual([
+        { job_id: 'in-1', type: 'blocked', guard: 'reply-routing', label: 'Reply kept in its own conversation' },
+      ]);
+    } finally {
+      _openLedgerForTest(null);
+    }
   });
 
   it('keeps the reply in the thread it answers', async () => {
