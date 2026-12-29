@@ -71,6 +71,7 @@ export const BOT_SCOPES = [
   // scope set for provisioned apps. Scope additions must be approved for
   // that set BEFORE landing in any transport, or the manual-install
   // fallback breaks on the unapproved scope.
+  'reactions:read',
   'reactions:write',
   'mpim:write',
   'mpim:history',
@@ -97,6 +98,8 @@ export const BOT_EVENTS = [
   'app_mention',
   'member_joined_channel',
   'member_left_channel',
+  'reaction_added',
+  'reaction_removed',
 ];
 
 /**

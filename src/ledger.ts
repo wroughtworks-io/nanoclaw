@@ -34,7 +34,10 @@ export type LedgerType =
   | 'failed'
   | 'blocked'
   | 'subagent_started'
-  | 'subagent_finished';
+  | 'subagent_finished'
+  | 'feedback'
+  | 'feedback_removed';
+export type LedgerFeedback = 'positive' | 'negative' | 'other';
 export type LedgerKind = 'conversation' | 'record' | 'message' | 'document';
 export type LedgerGuard = 'harness' | 'proxy' | 'reply-routing' | 'approval-hold' | 'rights' | 'other';
 export interface LedgerTokens {
@@ -60,6 +63,7 @@ export interface LedgerRow {
   subagent_id: string | null;
   guard: LedgerGuard | null;
   tokens: string | null;
+  feedback: LedgerFeedback | null;
   session_id: string | null;
 }
 
@@ -98,6 +102,7 @@ CREATE TABLE IF NOT EXISTS events (
   subagent_id TEXT,
   guard       TEXT,
   tokens      TEXT,
+  feedback    TEXT,
   session_id  TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS events_once ON events(job_id, type)
@@ -116,11 +121,30 @@ CREATE TABLE IF NOT EXISTS pending_end (
   at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_end_session ON pending_end(session_id);
+-- Which job produced each message the agent delivered, so a reaction on it can be tied back to
+-- the job (BUILD_LOG #1190). Bookkeeping, not part of the event record. Slack ts is unique per
+-- channel, hence the key.
+CREATE TABLE IF NOT EXISTS delivered_messages (
+  platform  TEXT NOT NULL,
+  channel   TEXT NOT NULL,
+  ts        TEXT NOT NULL,
+  job_id    TEXT NOT NULL,
+  agent     TEXT NOT NULL,
+  instance  TEXT,
+  t         TEXT NOT NULL,
+  PRIMARY KEY (platform, channel, ts)
+);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
   BEGIN SELECT RAISE(ABORT, 'ledger is append-only: use the retention procedure'); END;
 `;
+
+/** Columns added after the first release. Idempotent: checks the table before altering it. */
+export function migrate(d: Database.Database): void {
+  const cols = d.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'feedback')) d.exec('ALTER TABLE events ADD COLUMN feedback TEXT');
+}
 
 function handle(): Database.Database | null {
   if (resolved) return db;
@@ -132,6 +156,7 @@ function handle(): Database.Database | null {
     db = new Database(path.join(DATA_DIR, 'ledger.db'));
     db.pragma('journal_mode = WAL');
     db.exec(SCHEMA);
+    migrate(db);
     log.info('Job ledger on', { env: envName });
   } catch (err) {
     log.error('Job ledger could not open; staying off', { err });
@@ -149,6 +174,7 @@ export function _openLedgerForTest(env: string | null): Database.Database | null
   if (env) {
     db = new Database(':memory:');
     db.exec(SCHEMA);
+    migrate(db);
   }
   return db;
 }
@@ -204,8 +230,8 @@ function run(fn: (d: Database.Database) => void, what: string): void {
 }
 
 const INSERT = `INSERT OR IGNORE INTO events
-  (t, env, agent, job_id, request_id, type, kind, tool, label, requester, from_agent, subagent_id, guard, tokens, session_id)
-  VALUES (@t, @env, @agent, @job_id, @request_id, @type, @kind, @tool, @label, @requester, @from_agent, @subagent_id, @guard, @tokens, @session_id)`;
+  (t, env, agent, job_id, request_id, type, kind, tool, label, requester, from_agent, subagent_id, guard, tokens, feedback, session_id)
+  VALUES (@t, @env, @agent, @job_id, @request_id, @type, @kind, @tool, @label, @requester, @from_agent, @subagent_id, @guard, @tokens, @feedback, @session_id)`;
 
 export interface JobStart {
   agentName: string;
@@ -238,6 +264,7 @@ export function ledgerStart(s: JobStart): void {
       subagent_id: null,
       guard: null,
       tokens: null,
+      feedback: null,
       session_id: s.sessionId,
     };
     const ins = d.prepare(INSERT);
@@ -275,6 +302,7 @@ function follow(
     subagent_id: extra.subagent_id ?? null,
     guard: extra.guard ?? null,
     tokens: extra.tokens ?? null,
+    feedback: null,
     label: extra.label ? label(extra.label) : j.label,
   });
   return r.changes > 0;
@@ -443,6 +471,88 @@ export function ledgerBlocked(sessionId: string, guard: LedgerGuard, what: strin
   }, 'blocked');
 }
 
+const POSITIVE = new Set(['+1', 'thumbsup', 'heart', 'white_check_mark', 'tada', 'raised_hands', 'clap']);
+const NEGATIVE = new Set(['-1', 'thumbsdown', 'x', 'no_entry', 'disappointed']);
+
+/** Slack's raw emoji name without colons or a skin-tone suffix: "+1::skin-tone-3" → "+1". */
+export function cleanEmoji(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^:+|:+$/g, '')
+    .replace(/::skin-tone-[2-6]$/, '');
+}
+
+export function classifyReaction(raw: string): LedgerFeedback {
+  const e = cleanEmoji(raw);
+  return POSITIVE.has(e) ? 'positive' : NEGATIVE.has(e) ? 'negative' : 'other';
+}
+
+export interface DeliveredMessage {
+  platform: string;
+  channel: string;
+  /** Platform message id (Slack ts). */
+  ts: string;
+  jobId: string;
+  /** Delivering adapter instance, when known: a sibling app in the channel must not double-count. */
+  instance?: string | null;
+}
+
+/** The agent delivered a message for a job: remember which, so a later reaction can be tied back. */
+export function ledgerDelivered(m: DeliveredMessage): void {
+  run((d) => {
+    // File-only uploads come back as `file-<ms>`, which is not a message a person can react to.
+    if (!m.ts || m.ts.startsWith('file-')) return;
+    const j = startedRow(d, m.jobId);
+    if (!j) return;
+    d.prepare(
+      'INSERT OR IGNORE INTO delivered_messages (platform, channel, ts, job_id, agent, instance, t) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(m.platform, m.channel, m.ts, j.job_id, j.agent, m.instance ?? null, now());
+  }, 'delivered-message');
+}
+
+export interface ReactionFeedback {
+  platform: string;
+  channel: string;
+  ts: string;
+  added: boolean;
+  rawEmoji: string;
+  /** The reacting person, already in the ledger's requester style ("slack:U0ABC"). */
+  requester: string;
+  /** Receiving adapter instance. */
+  instance?: string | null;
+}
+
+/**
+ * A person reacted to a message the agent delivered. Writes feedback / feedback_removed on the
+ * job that produced it. Deliberately not `follow()`: feedback arrives after the job's end, when
+ * follow() refuses. Nothing is written for a message we did not record delivering.
+ */
+export function ledgerFeedback(f: ReactionFeedback): void {
+  run((d) => {
+    const m = d
+      .prepare('SELECT job_id, instance FROM delivered_messages WHERE platform = ? AND channel = ? AND ts = ?')
+      .get(f.platform, f.channel, f.ts) as { job_id: string; instance: string | null } | undefined;
+    if (!m) return;
+    if (m.instance && f.instance && m.instance !== f.instance) return;
+    const j = startedRow(d, m.job_id);
+    if (!j) return;
+    const emoji = cleanEmoji(f.rawEmoji);
+    if (!emoji) return;
+    d.prepare(INSERT).run({
+      ...j,
+      t: now(),
+      type: f.added ? 'feedback' : 'feedback_removed',
+      label: label(`Reaction :${emoji}:`),
+      requester: safeId(f.requester),
+      from_agent: null,
+      subagent_id: null,
+      guard: null,
+      tokens: null,
+      feedback: classifyReaction(emoji),
+    });
+  }, 'feedback');
+}
+
 /** Export rows as contract events (no session_id). */
 export function toContractEvent(r: LedgerRow): Record<string, unknown> {
   const e: Record<string, unknown> = {
@@ -462,5 +572,6 @@ export function toContractEvent(r: LedgerRow): Record<string, unknown> {
   if (r.subagent_id) e.subagent_id = r.subagent_id;
   if (r.guard) e.guard = r.guard;
   if (r.tokens) e.tokens = JSON.parse(r.tokens);
+  if (r.feedback) e.feedback = r.feedback;
   return e;
 }
