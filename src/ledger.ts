@@ -36,7 +36,9 @@ export type LedgerType =
   | 'subagent_started'
   | 'subagent_finished'
   | 'feedback'
-  | 'feedback_removed';
+  | 'feedback_removed'
+  | 'tool_used';
+export type LedgerDirection = 'read' | 'write';
 export type LedgerFeedback = 'positive' | 'negative' | 'other';
 export type LedgerKind = 'conversation' | 'record' | 'message' | 'document';
 export type LedgerGuard = 'harness' | 'proxy' | 'reply-routing' | 'approval-hold' | 'rights' | 'other';
@@ -64,6 +66,7 @@ export interface LedgerRow {
   guard: LedgerGuard | null;
   tokens: string | null;
   feedback: LedgerFeedback | null;
+  direction: LedgerDirection | null;
   session_id: string | null;
 }
 
@@ -103,6 +106,7 @@ CREATE TABLE IF NOT EXISTS events (
   guard       TEXT,
   tokens      TEXT,
   feedback    TEXT,
+  direction   TEXT,
   session_id  TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS events_once ON events(job_id, type)
@@ -144,6 +148,7 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 export function migrate(d: Database.Database): void {
   const cols = d.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === 'feedback')) d.exec('ALTER TABLE events ADD COLUMN feedback TEXT');
+  if (!cols.some((c) => c.name === 'direction')) d.exec('ALTER TABLE events ADD COLUMN direction TEXT');
 }
 
 function handle(): Database.Database | null {
@@ -230,8 +235,8 @@ function run(fn: (d: Database.Database) => void, what: string): void {
 }
 
 const INSERT = `INSERT OR IGNORE INTO events
-  (t, env, agent, job_id, request_id, type, kind, tool, label, requester, from_agent, subagent_id, guard, tokens, feedback, session_id)
-  VALUES (@t, @env, @agent, @job_id, @request_id, @type, @kind, @tool, @label, @requester, @from_agent, @subagent_id, @guard, @tokens, @feedback, @session_id)`;
+  (t, env, agent, job_id, request_id, type, kind, tool, label, requester, from_agent, subagent_id, guard, tokens, feedback, direction, session_id)
+  VALUES (@t, @env, @agent, @job_id, @request_id, @type, @kind, @tool, @label, @requester, @from_agent, @subagent_id, @guard, @tokens, @feedback, @direction, @session_id)`;
 
 export interface JobStart {
   agentName: string;
@@ -265,6 +270,7 @@ export function ledgerStart(s: JobStart): void {
       guard: null,
       tokens: null,
       feedback: null,
+      direction: null,
       session_id: s.sessionId,
     };
     const ins = d.prepare(INSERT);
@@ -290,7 +296,7 @@ function follow(
   d: Database.Database,
   jobId: string,
   type: LedgerType,
-  extra: Partial<Pick<LedgerRow, 'label' | 'subagent_id' | 'guard' | 'tokens'>> = {},
+  extra: Partial<Pick<LedgerRow, 'label' | 'subagent_id' | 'guard' | 'tokens' | 'direction'>> & { tool?: string } = {},
 ): boolean {
   const j = startedRow(d, jobId);
   if (!j || ended(d, j.job_id)) return false;
@@ -303,6 +309,8 @@ function follow(
     guard: extra.guard ?? null,
     tokens: extra.tokens ?? null,
     feedback: null,
+    direction: extra.direction ?? null,
+    tool: extra.tool ?? j.tool,
     label: extra.label ? label(extra.label) : j.label,
   });
   return r.changes > 0;
@@ -471,6 +479,91 @@ export function ledgerBlocked(sessionId: string, guard: LedgerGuard, what: strin
   }, 'blocked');
 }
 
+// ---- tool_used: an agent called an outside system (decision 0041: labels only) ----
+
+/** Known vendors by lowercase substring of the MCP server name → display name. Order matters. */
+const VENDORS: Array<[string, string]> = [
+  ['notion', 'Notion'],
+  ['raynet', 'RAYNET'],
+  ['linkedin', 'LinkedIn'],
+  ['gmail', 'Gmail'],
+  ['drive', 'Google Drive'],
+  ['calendar', 'Google Calendar'],
+  ['slack', 'Slack'],
+];
+
+/** Display name of the outside system behind an MCP server name; tenant-neutral. */
+export function toolDisplayName(server: string): string {
+  const low = server.toLowerCase();
+  for (const [needle, name] of VENDORS) if (low.includes(needle)) return name;
+  const words = low.split(/[^a-z0-9]+/).filter(Boolean);
+  const title = words.map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
+  return (title || 'Tool').slice(0, 40);
+}
+
+const WRITE_WORDS = new Set([
+  'create',
+  'update',
+  'delete',
+  'insert',
+  'append',
+  'post',
+  'send',
+  'write',
+  'patch',
+  'move',
+  'archive',
+  'add',
+  'set',
+  'upload',
+  'comment',
+]);
+
+/** Write when any word part of the function name is a write verb (also plurals/-s forms: "updates"). */
+export function toolDirection(fn: string): LedgerDirection {
+  const words = fn
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return words.some((w) => WRITE_WORDS.has(w)) ? 'write' : 'read';
+}
+
+/** Split `mcp__<server>__<fn>`; null for anything else (built-ins, malformed). */
+export function parseMcpTool(name: string): { server: string; fn: string } | null {
+  const m = /^mcp__(.+?)__(.+)$/.exec(name);
+  return m ? { server: m[1], fn: m[2] } : null;
+}
+
+/** The agent's own delivery channel (reply/send tools); delivery is already the `delivered` event. */
+const OWN_SERVERS = new Set(['nanoclaw']);
+
+export const TOOL_USED_COALESCE_MS = 10_000;
+
+/**
+ * The agent's outside tool call succeeded. Records system + direction only: never the arguments,
+ * result or any content. At most one event per (job, tool, direction) per 10 s. No-op outside a
+ * started, unended job.
+ */
+export function ledgerToolUsed(sessionId: string, mcpToolName: string, jobId?: string | null): void {
+  const p = parseMcpTool(String(mcpToolName ?? ''));
+  if (!p || OWN_SERVERS.has(p.server.toLowerCase())) return;
+  run((d) => {
+    const id = jobId ? safeId(jobId) : currentJobId(sessionId);
+    if (!id) return;
+    const tool = toolDisplayName(p.server);
+    const direction = toolDirection(p.fn);
+    const since = new Date(Date.now() - TOOL_USED_COALESCE_MS).toISOString();
+    const dup = d
+      .prepare(
+        "SELECT 1 FROM events WHERE job_id = ? AND type = 'tool_used' AND tool = ? AND direction = ? AND t > ? LIMIT 1",
+      )
+      .get(id, tool, direction, since);
+    if (dup) return;
+    follow(d, id, 'tool_used', { tool, direction, label: `${tool} ${direction}` });
+  }, 'tool_used');
+}
+
 const POSITIVE = new Set(['+1', 'thumbsup', 'heart', 'white_check_mark', 'tada', 'raised_hands', 'clap']);
 const NEGATIVE = new Set(['-1', 'thumbsdown', 'x', 'no_entry', 'disappointed']);
 
@@ -573,5 +666,6 @@ export function toContractEvent(r: LedgerRow): Record<string, unknown> {
   if (r.guard) e.guard = r.guard;
   if (r.tokens) e.tokens = JSON.parse(r.tokens);
   if (r.feedback) e.feedback = r.feedback;
+  if (r.direction) e.direction = r.direction;
   return e;
 }
