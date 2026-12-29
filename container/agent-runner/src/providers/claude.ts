@@ -279,6 +279,27 @@ export function reportHarnessBlock(toolName: string): void {
 }
 
 /**
+ * Job ledger: tell the host an outside (MCP) tool call succeeded. Tool name only, never its
+ * input or result. Silent unless the ledger is on; the host decides what counts (own delivery
+ * server excluded, coalescing, job window). Never throws.
+ */
+export function reportToolUsed(toolName: string): void {
+  if (process.env.NANOCLAW_LEDGER !== '1') return;
+  if (!toolName.startsWith('mcp__')) return;
+  try {
+    void Promise.resolve(
+      writeMessageOut({
+        id: `ledger-tool-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        kind: 'system',
+        content: JSON.stringify({ action: 'ledger_tool_used', tool: toolName }),
+      }),
+    ).catch(() => {});
+  } catch {
+    /* bookkeeping only */
+  }
+}
+
+/**
  * PreToolUse hook: record the current tool + its declared timeout so the host
  * sweep can widen its stuck tolerance while Bash is running a long-declared
  * script. Defense-in-depth: if SDK_DISALLOWED_TOOLS slips through somehow,
@@ -321,6 +342,13 @@ const postToolUseHook: HookCallback = async () => {
     log(`PostToolUse: failed to clear container_state: ${err instanceof Error ? err.message : String(err)}`);
   }
   return { continue: true };
+};
+
+/** PostToolUse only (a failed call is not a use): clear in-flight state, then report to the ledger. */
+const postToolUseSuccessHook: HookCallback = async (input, ...rest) => {
+  const i = input as { tool_name?: string };
+  reportToolUsed(i.tool_name ?? '');
+  return postToolUseHook(input, ...rest);
 };
 
 /**
@@ -633,7 +661,7 @@ export class ClaudeProvider implements AgentProvider {
         mcpServers: this.mcpServers,
         hooks: {
           PreToolUse: [{ hooks: [preToolUseHook] }],
-          PostToolUse: [{ hooks: [postToolUseHook] }],
+          PostToolUse: [{ hooks: [postToolUseSuccessHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
           PreCompact: [{ hooks: [createPreCompactHook(this.assistantName)] }],
         },
@@ -688,7 +716,12 @@ export class ClaudeProvider implements AgentProvider {
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Surface either so the poll-loop can deliver a
           // billing/quota notice to the user rather than dropping the turn.
-          const m = message as { result?: string; is_error?: boolean; errors?: string[]; usage?: Record<string, unknown> };
+          const m = message as {
+            result?: string;
+            is_error?: boolean;
+            errors?: string[];
+            usage?: Record<string, unknown>;
+          };
           const text = m.result ?? (m.errors && m.errors.length > 0 ? m.errors.join('\n') : null);
           yield { type: 'result', text, isError: m.is_error === true, usage: m.usage };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {

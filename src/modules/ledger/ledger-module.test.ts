@@ -72,3 +72,33 @@ describe('ledger module: harness refusals', () => {
     expect(rows()).toHaveLength(2);
   });
 });
+
+describe('ledger module: outside tool calls', () => {
+  afterEach(() => _openLedgerForTest(null));
+
+  it('ledger_tool_used records system and direction on the current job, from the tool name only', async () => {
+    _openLedgerForTest('staging');
+    ledgerStart({
+      agentName: 'Klára',
+      jobId: 'm7:g1',
+      sessionId: 's1',
+      kind: 'record',
+      tool: 'Slack',
+      label: 'Direct message',
+    });
+    const act = getDeliveryAction('ledger_tool_used')!;
+    await act({ tool: 'mcp__notion-osobni__notion-fetch', input: 'secret page', result: 'secret' }, session);
+    await act({ tool: 'mcp__nanoclaw__send_message' }, session);
+    await act({ tool: 42 }, session);
+    const e = rows().at(-1)!;
+    expect(e).toMatchObject({
+      type: 'tool_used',
+      tool: 'Notion',
+      direction: 'read',
+      label: 'Notion read',
+      kind: 'record',
+    });
+    expect(rows()).toHaveLength(2);
+    expect(JSON.stringify(rows())).not.toContain('secret');
+  });
+});
