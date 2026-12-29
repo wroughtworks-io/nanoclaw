@@ -77,6 +77,34 @@ describe('poll loop → job ledger', () => {
   });
 });
 
+describe('follow-ups pushed into an open query → job ledger', () => {
+  it('each turn names the job its prompt answers, not the first job of the container', async () => {
+    process.env.NANOCLAW_LEDGER = '1';
+    insert('m1');
+    const controller = new AbortController();
+    const provider = new MockProvider({}, () => '<message to="discord-test">done</message>');
+    const loop = runPollLoop({ provider, providerName: 'mock', cwd: '/tmp', signal: controller.signal }).catch(
+      () => {},
+    );
+    const chats = () =>
+      (getOutboundDb().prepare("SELECT COUNT(*) AS n FROM messages_out WHERE kind = 'chat'").get() as { n: number }).n;
+    const waitFor = async (n: number) => {
+      const start = Date.now();
+      while (Date.now() - start < 5000 && chats() < n) await new Promise((r) => setTimeout(r, 50));
+    };
+    await waitFor(1);
+    insert('m3'); // arrives while the query is still open → pushed as a follow-up
+    await waitFor(2);
+    await new Promise((r) => setTimeout(r, 100));
+    controller.abort();
+    await Promise.race([loop, new Promise((r) => setTimeout(r, 200))]);
+    const turns = ledgerRows()
+      .filter((r) => r.action === 'ledger_turn')
+      .map((r) => r.job_ids);
+    expect(turns).toEqual([['m1'], ['m3']]);
+  });
+});
+
 describe('harness refusal → job ledger', () => {
   it('reports the refused tool by name only when the ledger is on', async () => {
     reportHarnessBlock('mcp__raynet__deal_update');

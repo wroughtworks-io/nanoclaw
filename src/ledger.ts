@@ -107,6 +107,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS events_sub_once ON events(job_id, type, subage
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id, seq);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
 CREATE INDEX IF NOT EXISTS events_t ON events(t);
+-- Acked jobs waiting to be closed by the fallback once the session's container has stopped
+-- (BUILD_LOG #1164). Bookkeeping, not part of the event record: rows are deleted when settled.
+CREATE TABLE IF NOT EXISTS pending_end (
+  job_id      TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  outcome     TEXT NOT NULL,
+  at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_end_session ON pending_end(session_id);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
   BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -343,6 +352,46 @@ export function ledgerEnd(jobId: string, outcome: 'delivered' | 'failed', tokens
       follow(d, id, result, { tokens: tokens ? JSON.stringify(cleanTokens(tokens)) : null });
     })();
   }, 'end');
+}
+
+/**
+ * The host saw the container's ack for a job. The ack is not the end of the job's turn: a message
+ * pushed into an open query is acked when it is pushed, before the turn that answers it. So the ack
+ * is only noted here, and ledgerSettle closes it once the container has stopped — by then the
+ * container's ledger_turn row, which carries the tokens, has been written.
+ */
+export function ledgerAcked(jobId: string, sessionId: string, outcome: 'delivered' | 'failed'): void {
+  run((d) => {
+    d.prepare('INSERT OR IGNORE INTO pending_end (job_id, session_id, outcome, at) VALUES (?, ?, ?, ?)').run(
+      jobId,
+      sessionId,
+      outcome,
+      new Date().toISOString(),
+    );
+  }, 'acked');
+}
+
+/**
+ * Close a stopped session's acked jobs that no turn row ended. Jobs named by a turn row still
+ * waiting for delivery are left for that row (it carries the tokens) and settled on a later sweep.
+ */
+export function ledgerSettle(sessionId: string, awaitingTurnRow: ReadonlySet<string> = new Set()): void {
+  const d = handle();
+  if (!d) return;
+  let rows: { job_id: string; outcome: string }[] = [];
+  try {
+    rows = d.prepare('SELECT job_id, outcome FROM pending_end WHERE session_id = ?').all(sessionId) as typeof rows;
+  } catch (err) {
+    log.warn('Job ledger write failed', { what: 'settle', err });
+    return;
+  }
+  for (const r of rows) {
+    if (awaitingTurnRow.has(r.job_id)) continue;
+    ledgerEnd(r.job_id, r.outcome === 'failed' ? 'failed' : 'delivered');
+    run((db) => {
+      db.prepare('DELETE FROM pending_end WHERE job_id = ?').run(r.job_id);
+    }, 'settle');
+  }
 }
 
 function cleanTokens(t: LedgerTokens): LedgerTokens {

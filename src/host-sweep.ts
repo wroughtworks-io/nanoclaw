@@ -28,7 +28,7 @@
  *        → kill + reset this message + tries++. Semantics: "container
  *        claimed a message and went quiet past tolerance since the claim."
  */
-import { ledgerEnd } from './ledger.js';
+import { ledgerAcked, ledgerEnd, ledgerSettle } from './ledger.js';
 import fs from 'fs';
 
 import { ensureEgressNetwork } from './egress-lockdown.js';
@@ -186,11 +186,6 @@ export function ledgerTurnsAwaitingDelivery(mailbox: {
   return ids;
 }
 
-/** The acks the ledger fallback should close: those whose turn row is not waiting to be delivered. */
-export function ledgerFallbackAcks<T extends { messageId: string }>(acks: T[], pendingTurns: ReadonlySet<string>): T[] {
-  return acks.filter((a) => !pendingTurns.has(a.messageId));
-}
-
 /** A per-task session with no live tasks and no running container is spent → close it. */
 export function shouldCloseTaskSession(
   threadId: string | null,
@@ -210,13 +205,12 @@ async function sweepSession(session: Session): Promise<void> {
     const exists = await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
       const acks = mailbox.getTerminalProcessingAcks();
       mailbox.applyProcessingAcks(acks);
-      // Job ledger fallback: closes a job whose container turn row never arrived. A turn row still
-      // waiting for delivery wins — it carries the tokens, and the ledger keeps only the first
-      // terminal per job, so closing here first would drop them (BUILD_LOG #1162).
-      const pendingTurns = ledgerTurnsAwaitingDelivery(mailbox);
-      for (const ack of ledgerFallbackAcks(acks, pendingTurns)) {
-        ledgerEnd(ack.messageId, ack.status === 'completed' ? 'delivered' : 'failed');
-      }
+      // Job ledger fallback: closes a job whose container turn row never arrived. The ack only notes
+      // the job; it is closed once the container has stopped, and a turn row still waiting for
+      // delivery wins — it carries the tokens, and the ledger keeps one terminal per job (#1162–#1164).
+      for (const ack of acks)
+        ledgerAcked(ack.messageId, session.id, ack.status === 'completed' ? 'delivered' : 'failed');
+      if (!isContainerRunning(session.id)) ledgerSettle(session.id, ledgerTurnsAwaitingDelivery(mailbox));
       dueCount = mailbox.countDueMessages();
       shouldWake = dueCount > 0 && !isContainerRunning(session.id);
       if (!shouldWake) {
