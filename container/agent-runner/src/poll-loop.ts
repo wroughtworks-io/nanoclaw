@@ -395,6 +395,17 @@ export async function processQuery(
   // the same prompt again. Unused (and unmaintained) when the provider
   // doesn't implement `onExchangeComplete`.
   const archivePrompts: string[] = [initialPrompt];
+  // Job ledger: the job ids each queued prompt answers, advanced in step with archivePrompts. A
+  // follow-up pushed into the open query is its own job; a nudge retry answers the same one.
+  // Reporting initialBatchIds on every result named the container's FIRST job for every later turn
+  // (BUILD_LOG #1164), so later jobs were closed by the host's fallback without tokens.
+  const turnJobs: string[][] = [initialBatchIds];
+  let lastTurnJobs = initialBatchIds;
+  const currentTurnJobs = () => turnJobs[0] ?? lastTurnJobs;
+  const advanceTurn = () => {
+    archivePrompts.shift();
+    turnJobs.shift();
+  };
 
   // Concurrent polling: push follow-ups into the active query as they arrive.
   // We do NOT force-end the stream on silence — keeping the query open avoids
@@ -486,6 +497,7 @@ export async function processQuery(
         taskBlockNudged = false;
         query.push(prompt);
         archivePrompts.push(prompt);
+        turnJobs.push(keptIds);
         markCompleted(keptIds);
       } catch (err) {
         // Without this catch the rejection escapes the void IIFE and Node
@@ -547,7 +559,7 @@ export async function processQuery(
           midTurnTail = scan.tail;
         }
       } else if (event.type === 'subagent') {
-        reportSubagentToLedger(initialBatchIds[0], event.phase, event.id);
+        reportSubagentToLedger(currentTurnJobs()[0], event.phase, event.id);
       } else if (event.type === 'result') {
         // A result — with or without text — means the turn is done. Mark
         // the initial batch completed now so the host sweep doesn't see
@@ -555,7 +567,8 @@ export async function processQuery(
         // follow-up pushes. The agent may have responded via MCP
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
-        reportTurnToLedger(initialBatchIds, event.isError === true, event.usage);
+        lastTurnJobs = currentTurnJobs();
+        reportTurnToLedger(lastTurnJobs, event.isError === true, event.usage);
         markCompleted(initialBatchIds);
         if (event.text) {
           const { sent, hasUnwrapped, taskBlocks, resultBlocks } = await dispatchResultText(event.text, routing, {
@@ -592,7 +605,7 @@ export async function processQuery(
               continuation: queryContinuation ?? initialContinuation,
               status: 'error',
             });
-            archivePrompts.shift();
+            advanceTurn();
           } else {
             // An unwrapped final text only warrants the wrap-nudge when NOTHING
             // was delivered this turn — hasUnwrapped already folds in the
@@ -628,9 +641,9 @@ export async function processQuery(
             // A retry result (wrapping or task-block nudge) answers the SAME
             // user prompt — keep it queued so the retry archives against it,
             // not the nudge text.
-            if (!willRetryWrapping && !willRetryTaskBlocks) archivePrompts.shift();
+            if (!willRetryWrapping && !willRetryTaskBlocks) advanceTurn();
           }
-        } else archivePrompts.shift();
+        } else advanceTurn();
         // Turn boundary: reset the per-turn sent count after the result's
         // nudge decision has used it. A nudge retry re-counts via its own
         // text events before the retry result, so resetting on every result
@@ -1211,4 +1224,3 @@ function reportSubagentToLedger(jobId: string | undefined, phase: 'started' | 'f
     /* bookkeeping only */
   }
 }
-
