@@ -6,6 +6,7 @@ import path from 'path';
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
+import { writeMessageOut } from '../db/messages-out.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { shimCwd } from './cwd-shim.js';
@@ -229,6 +230,54 @@ function formatTranscriptMarkdown(messages: ParsedMessage[], title?: string | nu
   return lines.join('\n');
 }
 
+const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
+
+/**
+ * Subagent starts and ends, read from the SDK message stream: an assistant tool_use of a
+ * subagent tool opens one, the user tool_result with the same id closes it. Only ids leave.
+ */
+export function scanSubagents(
+  message: unknown,
+  open: Set<string>,
+): Array<{ type: 'subagent'; phase: 'started' | 'finished'; id: string }> {
+  const out: Array<{ type: 'subagent'; phase: 'started' | 'finished'; id: string }> = [];
+  const m = message as { type?: string; message?: { content?: unknown } };
+  const content = m?.message?.content;
+  if (!Array.isArray(content)) return out;
+  for (const block of content as Array<Record<string, unknown>>) {
+    if (m.type === 'assistant' && block?.type === 'tool_use' && SUBAGENT_TOOLS.has(String(block.name))) {
+      const id = String(block.id ?? '');
+      if (id && !open.has(id)) {
+        open.add(id);
+        out.push({ type: 'subagent', phase: 'started', id });
+      }
+    } else if (m.type === 'user' && block?.type === 'tool_result') {
+      const id = String(block.tool_use_id ?? '');
+      if (open.delete(id)) out.push({ type: 'subagent', phase: 'finished', id });
+    }
+  }
+  return out;
+}
+
+/**
+ * Job ledger (Wroughtworks decision 0039): tell the host the harness refused a tool call. Tool
+ * name only, never its input. Silent unless the host turned the ledger on. Never throws.
+ */
+export function reportHarnessBlock(toolName: string): void {
+  if (process.env.NANOCLAW_LEDGER !== '1') return;
+  try {
+    void Promise.resolve(
+      writeMessageOut({
+        id: `ledger-block-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        kind: 'system',
+        content: JSON.stringify({ action: 'ledger_blocked', tool: toolName }),
+      }),
+    ).catch(() => {});
+  } catch {
+    /* bookkeeping only */
+  }
+}
+
 /**
  * PreToolUse hook: record the current tool + its declared timeout so the host
  * sweep can widen its stuck tolerance while Bash is running a long-declared
@@ -239,12 +288,14 @@ const preToolUseHook: HookCallback = async (input) => {
   const i = input as { tool_name?: string; tool_input?: Record<string, unknown> };
   const toolName = i.tool_name ?? '';
   if (THIRD_PARTY_MCP_MUTATION.test(toolName)) {
+    reportHarnessBlock(toolName);
     return {
       decision: 'block' as const,
       stopReason: `${toolName} is a write through a third-party MCP server and is denied by default. Read, then propose the change to a human.`,
     };
   }
   if (SDK_DISALLOWED_TOOLS.includes(toolName)) {
+    reportHarnessBlock(toolName);
     return {
       decision: 'block',
       stopReason: `Tool '${toolName}' is not available in this environment — use the nanoclaw equivalent.`,
@@ -593,12 +644,16 @@ export class ClaudeProvider implements AgentProvider {
 
     async function* translateEvents(): AsyncGenerator<ProviderEvent> {
       let messageCount = 0;
+      const openSubagents = new Set<string>();
       for await (const message of sdkResult) {
         if (aborted) return;
         messageCount++;
 
         // Yield activity for every SDK event so the poll loop knows the agent is working
         yield { type: 'activity' };
+
+        // Job ledger: subagents are Task/Agent tool calls; their tool_result ends them.
+        for (const sub of scanSubagents(message, openSubagents)) yield sub;
 
         if (message.type === 'system' && message.subtype === 'init') {
           yield { type: 'init', continuation: message.session_id };
@@ -633,9 +688,9 @@ export class ClaudeProvider implements AgentProvider {
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Surface either so the poll-loop can deliver a
           // billing/quota notice to the user rather than dropping the turn.
-          const m = message as { result?: string; is_error?: boolean; errors?: string[] };
+          const m = message as { result?: string; is_error?: boolean; errors?: string[]; usage?: Record<string, unknown> };
           const text = m.result ?? (m.errors && m.errors.length > 0 ? m.errors.join('\n') : null);
-          yield { type: 'result', text, isError: m.is_error === true };
+          yield { type: 'result', text, isError: m.is_error === true, usage: m.usage };
         } else if (message.type === 'system' && (message as { subtype?: string }).subtype === 'api_retry') {
           yield { type: 'error', message: 'API retry', retryable: true };
         } else if (message.type === 'rate_limit_event') {

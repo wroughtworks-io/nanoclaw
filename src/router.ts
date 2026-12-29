@@ -17,6 +17,7 @@
  * drops (no agent wired, no trigger match); the access gate writes rows
  * for policy refusals.
  */
+import { ledgerStart } from './ledger.js';
 import { getChannelAdapter, getChannelDefaults } from './channels/channel-registry.js';
 import { resolveThreadPolicy, resolveUnknownSenderPolicy } from './channels/channel-defaults.js';
 import { gateCommand } from './command-gate.js';
@@ -674,6 +675,25 @@ async function deliverToAgent(
   // sticky never outruns the message that justified it.
   if (wake) await markSessionEngaged(session.id);
 
+  // Job ledger (decisions 0039/0041): a waking message is a job. Fixed host labels, never text.
+  if (wake) {
+    ledgerStart({
+      agentName: agentGroup.name,
+      jobId: messageId,
+      sessionId: session.id,
+      tool: toolName(deliveryAddr.channelType),
+      label:
+        mg.is_group === 0
+          ? 'Direct message'
+          : effectiveThreadId
+            ? 'Reply in a thread'
+            : event.message.isMention === true
+              ? 'Mention in a channel'
+              : 'Message in a channel',
+      requester: userId,
+    });
+  }
+
   if (wake) {
     // Cross-session context: fan the triggering message into sibling
     // sessions of the SAME conversation as trigger=0 'session-echo' rows.
@@ -769,6 +789,12 @@ async function deliverToAgent(
  * collide across sessions (or, more subtly, within one session if re-routed
  * after a retry). Namespace by agent_group_id to keep ids unique per session.
  */
+/** Channel type as the tool a job came through: "slack" → "Slack". */
+function toolName(channelType: string | null | undefined): string {
+  const c = (channelType ?? '').trim();
+  return c ? c.charAt(0).toUpperCase() + c.slice(1) : 'Chat';
+}
+
 function messageIdForAgent(baseId: string | undefined, agentGroupId: string): string {
   const id = baseId && baseId.length > 0 ? baseId : generateId();
   return `${id}:${agentGroupId}`;
