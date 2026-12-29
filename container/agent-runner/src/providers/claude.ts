@@ -6,6 +6,7 @@ import path from 'path';
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
+import { writeMessageOut } from '../db/messages-out.js';
 import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
 import { TIMEZONE, formatLocalStamp } from '../timezone.js';
 import { shimCwd } from './cwd-shim.js';
@@ -259,6 +260,25 @@ export function scanSubagents(
 }
 
 /**
+ * Job ledger (Wroughtworks decision 0039): tell the host the harness refused a tool call. Tool
+ * name only, never its input. Silent unless the host turned the ledger on. Never throws.
+ */
+export function reportHarnessBlock(toolName: string): void {
+  if (process.env.NANOCLAW_LEDGER !== '1') return;
+  try {
+    void Promise.resolve(
+      writeMessageOut({
+        id: `ledger-block-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        kind: 'system',
+        content: JSON.stringify({ action: 'ledger_blocked', tool: toolName }),
+      }),
+    ).catch(() => {});
+  } catch {
+    /* bookkeeping only */
+  }
+}
+
+/**
  * PreToolUse hook: record the current tool + its declared timeout so the host
  * sweep can widen its stuck tolerance while Bash is running a long-declared
  * script. Defense-in-depth: if SDK_DISALLOWED_TOOLS slips through somehow,
@@ -268,12 +288,14 @@ const preToolUseHook: HookCallback = async (input) => {
   const i = input as { tool_name?: string; tool_input?: Record<string, unknown> };
   const toolName = i.tool_name ?? '';
   if (THIRD_PARTY_MCP_MUTATION.test(toolName)) {
+    reportHarnessBlock(toolName);
     return {
       decision: 'block' as const,
       stopReason: `${toolName} is a write through a third-party MCP server and is denied by default. Read, then propose the change to a human.`,
     };
   }
   if (SDK_DISALLOWED_TOOLS.includes(toolName)) {
+    reportHarnessBlock(toolName);
     return {
       decision: 'block',
       stopReason: `Tool '${toolName}' is not available in this environment — use the nanoclaw equivalent.`,

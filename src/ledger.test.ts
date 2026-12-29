@@ -199,3 +199,23 @@ describe('job ledger', () => {
     expect(agentSlug('42')).toMatch(/^[a-z]/);
   });
 });
+
+describe('job ledger: refusal attribution', () => {
+  afterEach(() => _openLedgerForTest(null));
+
+  it('puts a refusal on the job the refused reply answered, not merely the latest one', () => {
+    _openLedgerForTest('staging');
+    start('older:g1', 's8');
+    start('newer:g1', 's8');
+    ledgerBlocked('s8', 'reply-routing', 'Reply kept in its own conversation', 'older:g1');
+    ledgerBlocked('s8', 'rights', 'x refused', 'not-a-job');
+    expect(types('older:g1')).toEqual(['started', 'blocked']);
+    expect(types('newer:g1')).toEqual(['started', 'blocked']);
+  });
+
+  it('records nothing when no job is open in the session', () => {
+    _openLedgerForTest('staging');
+    ledgerBlocked('nobody', 'rights', 'x refused');
+    expect(rows()).toHaveLength(0);
+  });
+});

@@ -5,13 +5,14 @@
  *
  *   ledger_turn      → the turn's batch ended; first job carries the SDK's token usage.
  *   ledger_subagent  → a subagent (SDK Task) started or finished inside a job.
+ *   ledger_blocked   → the container's harness refused a tool call (tool name only).
  *
  * Unguarded: both only append bookkeeping to the ledger. They store no content and change
  * nothing the agent or a person can see. Off when the ledger is off.
  */
 import { registerDeliveryAction } from '../../delivery.js';
 import { unguarded } from '../../guard/types.js';
-import { ledgerAnswered, ledgerEnd, ledgerSubagent, type LedgerTokens } from '../../ledger.js';
+import { ledgerAnswered, ledgerBlocked, ledgerEnd, ledgerSubagent, type LedgerTokens } from '../../ledger.js';
 import { registerApprovalResolvedHandler } from '../approvals/primitive.js';
 
 function tokensFrom(u: unknown): LedgerTokens | null {
@@ -45,6 +46,16 @@ registerDeliveryAction(
     ledgerSubagent(content.job_id, content.phase, content.subagent_id);
   },
   unguarded('appends subagent bookkeeping to the host ledger; no content, no side effect'),
+);
+
+registerDeliveryAction(
+  'ledger_blocked',
+  async (content, session) => {
+    const tool = typeof content.tool === 'string' ? content.tool.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60) : '';
+    if (!tool) return;
+    ledgerBlocked(session.id, 'harness', `${tool} denied by the harness`);
+  },
+  unguarded('appends a harness refusal (tool name only) to the host ledger; no content, no side effect'),
 );
 
 registerApprovalResolvedHandler(({ session, outcome }) => ledgerAnswered(session.id, outcome));

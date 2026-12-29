@@ -21,6 +21,7 @@
  *
  * The guard itself fails closed: a throwing decide denies.
  */
+import { ledgerBlocked } from '../ledger.js';
 import { getPendingApproval } from '../db/sessions.js';
 import { log } from '../log.js';
 import { isGuardedAction, type GuardedAction } from './guard-actions.js';
@@ -45,6 +46,7 @@ export async function guard(action: GuardedAction, input: GuardInput): Promise<G
     return DENY('guard failure (failing closed)');
   }
 
+  if (decision.effect === 'deny') recordRefusal(action.action, input);
   if (!input.grant || decision.effect !== 'hold') {
     // A grant never loosens a deny (the checks re-run live), and a
     // grant on an already-allowed action is a no-op.
@@ -69,4 +71,10 @@ async function grantSatisfies(action: GuardedAction, input: GuardInput): Promise
   if (!live || live.action !== action.grantActionName) return false;
   if (action.grantCoversRequest && !action.grantCoversRequest(grant, input)) return false;
   return true;
+}
+
+/** Job ledger (decision 0039): an agent's action the guard refused. Holds are not refusals — they wait. */
+function recordRefusal(actionName: string, input: GuardInput): void {
+  if (input.actor.kind !== 'agent' || !input.actor.sessionId) return;
+  ledgerBlocked(input.actor.sessionId, 'rights', `${actionName} refused`);
 }

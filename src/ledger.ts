@@ -376,11 +376,17 @@ export function ledgerSubagent(jobId: string, phase: 'started' | 'finished', sub
   }, 'subagent');
 }
 
-/** A guard refused something during the session's current job (card 4 wires the guards). */
-export function ledgerBlocked(sessionId: string, guard: LedgerGuard, what: string): void {
+/**
+ * A guard refused something. Attributed to the job named (when the host knows which message the
+ * refused action answered), else to the session's current job. Unattributable refusals are
+ * logged, not invented into a job.
+ */
+export function ledgerBlocked(sessionId: string, guard: LedgerGuard, what: string, jobId?: string | null): void {
   run((d) => {
-    const id = currentJobId(sessionId);
+    const named = jobId ? safeId(jobId) : null;
+    const id = named && startedRow(d, named) ? named : currentJobId(sessionId);
     if (id) follow(d, id, 'blocked', { guard, label: what });
+    else log.info('Guard refusal outside any recorded job', { sessionId, guard, what });
   }, 'blocked');
 }
 

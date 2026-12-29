@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
+import { reportHarnessBlock } from './providers/claude.js';
 import { MockProvider } from './providers/mock.js';
 import { runPollLoop } from './poll-loop.js';
 
@@ -73,5 +74,17 @@ describe('poll loop → job ledger', () => {
     insert('m1');
     await turn();
     expect(ledgerRows()).toHaveLength(0);
+  });
+});
+
+describe('harness refusal → job ledger', () => {
+  it('reports the refused tool by name only when the ledger is on', async () => {
+    reportHarnessBlock('mcp__raynet__deal_update');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ledgerRows()).toHaveLength(0);
+    process.env.NANOCLAW_LEDGER = '1';
+    reportHarnessBlock('mcp__raynet__deal_update');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ledgerRows()).toEqual([{ action: 'ledger_blocked', tool: 'mcp__raynet__deal_update' }]);
   });
 });

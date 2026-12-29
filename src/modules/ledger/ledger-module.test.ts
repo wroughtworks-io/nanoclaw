@@ -53,3 +53,22 @@ describe('ledger module: what the container reports', () => {
     expect(rows().map((e) => e.type)).toEqual(['started', 'subagent_started', 'subagent_finished']);
   });
 });
+
+describe('ledger module: harness refusals', () => {
+  afterEach(() => _openLedgerForTest(null));
+
+  it("ledger_blocked records the tool name only, on the session's current job", async () => {
+    _openLedgerForTest('staging');
+    ledgerStart({ agentName: 'Marta', jobId: 'm9:g1', sessionId: 's1', tool: 'Slack', label: 'Direct message' });
+    const act = getDeliveryAction('ledger_blocked')!;
+    await act({ tool: 'mcp__raynet__deal_update' }, session);
+    await act({ tool: '' }, session);
+    const last = rows().at(-1)!;
+    expect(last).toMatchObject({
+      type: 'blocked',
+      guard: 'harness',
+      label: 'mcp__raynet__deal_update denied by the harness',
+    });
+    expect(rows()).toHaveLength(2);
+  });
+});

@@ -3,6 +3,7 @@
  * SQLite reads runner-owned outbound state read-only and records delivery in
  * host-owned inbound state; other implementations preserve that ownership.
  */
+import { ledgerBlocked } from './ledger.js';
 import {
   getRunningSessions,
   getActiveSessions,
@@ -444,6 +445,7 @@ async function deliverMessage(
         inReplyTo: msg.inReplyTo,
         senderUserId: decision.senderUserId,
       });
+      ledgerBlocked(session.id, 'reply-routing', 'Reply kept in its own conversation', msg.inReplyTo);
       reroutedFrom = mg;
       mg = decision.to;
       route.channelType = mg.channel_type;
